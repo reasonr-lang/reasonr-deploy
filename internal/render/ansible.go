@@ -64,6 +64,8 @@ func (s Secret) lookup() (string, error) {
 	switch {
 	case s.Env != "":
 		return fmt.Sprintf("{{ lookup('ansible.builtin.env', '%s') }}", s.Env), nil
+	case s.File != "" && s.Generate != "":
+		return fmt.Sprintf("{{ lookup('ansible.builtin.file', '%s') }}", s.file), nil
 	case s.File != "":
 		// A file a role writes (Vault's token) is missing until it runs.
 		return fmt.Sprintf("{{ lookup('ansible.builtin.file', '%s', errors='ignore') | default('', true) }}", s.file), nil
