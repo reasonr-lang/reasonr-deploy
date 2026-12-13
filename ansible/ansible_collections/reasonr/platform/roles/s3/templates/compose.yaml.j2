@@ -1,0 +1,17 @@
+# {{ ansible_managed }}
+name: reasonr-s3
+services:
+  rustfs:
+    image: rustfs/rustfs:{{ reasonr_s3.version }}
+    restart: unless-stopped
+    extra_hosts: {{ reasonr_extra_hosts | default([]) | to_json }}
+    environment:
+      RUSTFS_ACCESS_KEY: "{{ reasonr_secrets['s3-access-key'] }}"
+      RUSTFS_SECRET_KEY: "{{ reasonr_secrets['s3-secret-key'] }}"
+      RUSTFS_VOLUMES: /data
+      RUSTFS_ADDRESS: ":9000"
+    ports: ["9000:9000"]
+    volumes: ["data:/data"]
+    healthcheck: {test: ["CMD-SHELL", "curl -sf http://127.0.0.1:9000/health || wget -qO- http://127.0.0.1:9000/health"], interval: 2s, retries: 60}
+volumes:
+  data: {}

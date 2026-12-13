@@ -1,0 +1,24 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version: "1.27.4"
+          cache-dependency-path: go.sum
+      - name: staticcheck and Ansible
+        run: |
+          go install honnef.co/go/tools/cmd/staticcheck@2026.2.2
+          pipx install --include-deps ansible
+          ansible-galaxy collection install community.docker community.hashi_vault ansible.posix
+          echo "$(go env GOPATH)/bin" >> "$GITHUB_PATH"
+      - run: make check

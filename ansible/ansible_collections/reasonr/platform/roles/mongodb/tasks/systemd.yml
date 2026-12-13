@@ -1,0 +1,4 @@
+---
+- name: The mongodb as Linux services
+  ansible.builtin.fail:
+    msg: "mode systemd comes with stage P5 of plan 0042"

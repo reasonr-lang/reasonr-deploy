@@ -1,0 +1,121 @@
+package check
+
+import (
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/tycheg/reasonr-deploy/internal/env"
+)
+
+// platform copies testdata/platform and applies edits to its staging
+// environment's files.
+func platform(t *testing.T, edits map[string]string) string {
+	t.Helper()
+	root := t.TempDir()
+	err := filepath.Walk("testdata/platform", func(p string, info os.FileInfo, err error) error {
+		if err != nil {
+			return err
+		}
+		rel, _ := filepath.Rel("testdata/platform", p)
+		if info.IsDir() {
+			return os.MkdirAll(filepath.Join(root, rel), 0o755)
+		}
+		data, err := os.ReadFile(p)
+		if err != nil {
+			return err
+		}
+		return os.WriteFile(filepath.Join(root, rel), data, 0o644)
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for f, c := range edits {
+		file := filepath.Join(root, "deploy", "environments", "staging", f)
+		if c == "" {
+			os.Remove(file)
+			continue
+		}
+		data, _ := os.ReadFile(file)
+		old, new, _ := strings.Cut(c, " => ")
+		if !strings.Contains(string(data), old) {
+			t.Fatalf("%s has no %q", f, old)
+		}
+		os.WriteFile(file, []byte(strings.Replace(string(data), old, new, 1)), 0o644)
+	}
+	return root
+}
+
+func problems(t *testing.T, root string) string {
+	t.Helper()
+	e, err := env.Load(root, "staging")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var out []string
+	for _, p := range Environment(e, filepath.Join(root, "src", "engine", "components.yaml")) {
+		out = append(out, p.String())
+	}
+	return strings.Join(out, "\n")
+}
+
+// TestValid: the testdata's staging passes, the defaults merged.
+func TestValid(t *testing.T) {
+	root := platform(t, nil)
+	if got := problems(t, root); got != "" {
+		t.Errorf("problems:\n%s", got)
+	}
+	e, _ := env.Load(root, "staging")
+	if e.Engine.Roles["api"] != 1 || e.Backup.RTO != "1h" || len(e.Engine.Hosts) != 1 {
+		t.Errorf("the defaults: %+v", e)
+	}
+}
+
+// TestProblems: each rule of the check.
+func TestProblems(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		edits map[string]string
+		want  string
+	}{
+		{"a dependency the engine uses, not deployed",
+			map[string]string{"environment.yaml": `  vault: {placement: compose, version: "2.2", hosts: [app1]}` + "\n => "},
+			"error: dependencies: vault is not deployed, but deploy/environments/staging/engine.yaml uses it for the KMS"},
+		{"a dependency the engine does not use",
+			map[string]string{"environment.yaml": "dependencies:\n => dependencies:\n  kafka: {placement: compose, version: \"4.4\", hosts: [app1]}\n"},
+			"error: dependencies.kafka: the platform does not use it"},
+		{"an adapter the manifest does not link",
+			map[string]string{"engine.yaml": "type: postgres, dsn_env => type: mongodb, dsn_env"},
+			"links no adapter for it"},
+		{"a placement the engine's way does not take",
+			map[string]string{"environment.yaml": "postgres: {placement: compose => postgres: {placement: kubernetes"},
+			"error: dependencies.postgres: placement kubernetes with the engine on compose is not supported"},
+		{"a managed dependency without its connection",
+			map[string]string{"environment.yaml": `vault: {placement: compose, version: "2.2", hosts: [app1]} => vault: {placement: managed, connection: kms}`},
+			`error: dependencies.vault: no connection "kms" in connections`},
+		{"a host not in the inventory",
+			map[string]string{"environment.yaml": "postgres: {placement: compose, version: \"19\", hosts: [app1]} => postgres: {placement: compose, version: \"19\", hosts: [db1]}"},
+			"error: dependencies.postgres: the host db1 is not in inventory.yaml"},
+		{"a version out of the support matrix",
+			map[string]string{"environment.yaml": `version: "19"` + " => " + `version: "15"`},
+			"warning: dependencies.postgres: version 15 is not in the release's support matrix"},
+		{"a variable the engine reads, not set",
+			map[string]string{"environment.yaml": `    VAULT_TOKEN: "${secrets.vault-token}"` + "\n => "},
+			"error: engine.env: deploy/environments/staging/engine.yaml reads VAULT_TOKEN, which the environment does not set"},
+		{"a secret not in secrets.yaml",
+			map[string]string{"secrets.yaml": "vault-token: => vault-tokens:"},
+			"error: engine.env.VAULT_TOKEN: ${secrets.vault-token}: not in secrets.yaml"},
+		{"systemd without the archive",
+			map[string]string{"environment.yaml": "deploy: compose => deploy: systemd"},
+			"error: artifact: systemd takes the archive and its hash"},
+		{"a role that is not one",
+			map[string]string{"environment.yaml": "  hosts: [app1]\n  env: =>   hosts: [app1]\n  roles: {web: 1}\n  env:"},
+			`error: engine.roles: "web" is not a role`},
+	} {
+		got := problems(t, platform(t, tc.edits))
+		if !strings.Contains(got, tc.want) {
+			t.Errorf("%s: no %q in:\n%s", tc.name, tc.want, got)
+		}
+	}
+}

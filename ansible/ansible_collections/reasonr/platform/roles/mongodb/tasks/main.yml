@@ -1,0 +1,3 @@
+---
+- name: The mongodb by its mode
+  ansible.builtin.include_tasks: "{{ reasonr_mongodb.mode | default('compose') }}.yml"

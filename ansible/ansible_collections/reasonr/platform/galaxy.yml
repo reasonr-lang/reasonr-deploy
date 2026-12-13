@@ -1,0 +1,11 @@
+namespace: reasonr
+name: platform
+version: 0.7.5
+readme: README.md
+authors: [Nikita Matsko]
+description: A ReasonR platform and its dependencies, from an environment's description (plan 0042 of reasonr-compiler)
+license: [Apache-2.0]
+repository: https://github.com/tycheg/reasonr-deploy
+dependencies:
+  community.docker: ">=4.0.0"
+  community.hashi_vault: ">=6.0.0"

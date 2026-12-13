@@ -1,0 +1,272 @@
+// Package env reads an environment's description (plan 0042 of
+// reasonr-compiler, §3): deploy/defaults.yaml under
+// deploy/environments/<name>/environment.yaml, the engine's configuration
+// beside it, the inventory of hosts for the Ansible ways.
+package env
+
+import (
+	"fmt"
+	"os"
+	"path/filepath"
+	"sort"
+	"strings"
+
+	"gopkg.in/yaml.v3"
+)
+
+// The ways to deploy, and the placements of a part.
+const (
+	Kubernetes = "kubernetes"
+	Compose    = "compose"
+	Systemd    = "systemd"
+	Managed    = "managed"
+)
+
+// Environment is one environment: staging, production, a preview.
+type Environment struct {
+	Name string `yaml:"-"`
+	// Dir is the environment's directory; Root is the platform's.
+	Dir  string `yaml:"-"`
+	Root string `yaml:"-"`
+
+	// Deploy is the way the engine is deployed.
+	Deploy   string   `yaml:"deploy"`
+	Artifact Artifact `yaml:"artifact"`
+	Engine   Engine   `yaml:"engine"`
+	// Dependencies by name: postgres, mongodb, kafka, vault, keycloak, s3.
+	Dependencies map[string]*Dependency `yaml:"dependencies"`
+	// Services are the product's own processes beside the engine: the
+	// integrations' image, by name.
+	Services map[string]*Service `yaml:"services"`
+	// Connections are the managed dependencies' addresses, by name.
+	Connections map[string]*Connection `yaml:"connections"`
+	Domains     Domains                `yaml:"domains"`
+	Tenants     []string               `yaml:"tenants"`
+	// Backup is the targets of plan 0042 §8.
+	Backup Backup `yaml:"backup"`
+
+	Inventory *Inventory `yaml:"-"`
+}
+
+// Artifact is the release built once: the image and the archive by hash.
+type Artifact struct {
+	Image   string `yaml:"image"`
+	Archive string `yaml:"archive"`
+	SHA256  string `yaml:"sha256"`
+	// Model is the model's sources the engine compiles at start, until it
+	// starts from a built program (roadmap item 33.1); relative to the
+	// platform.
+	Model string `yaml:"model"`
+	// Files are images saved by docker save, loaded on the hosts where no
+	// registry is reached (a local virtual machine); relative to the
+	// platform.
+	Files []string `yaml:"files"`
+}
+
+// Engine is how the engine runs.
+type Engine struct {
+	// Roles are the processes by their roles ("api", "timers,dispatch")
+	// and how many of each.
+	Roles map[string]int `yaml:"roles"`
+	// Config is the engine's configuration, relative to the environment.
+	Config string `yaml:"config"`
+	// Hosts are the hosts it runs on (compose, systemd).
+	Hosts []string `yaml:"hosts"`
+	// Env are the variables the configuration reads (dsn_env, token_env,
+	// key_env…): text with ${connections.<part>} and ${secrets.<name>}.
+	Env map[string]string `yaml:"env"`
+}
+
+// Dependency is a part the engine needs and where it is placed.
+type Dependency struct {
+	Placement string   `yaml:"placement"`
+	Version   string   `yaml:"version"`
+	Hosts     []string `yaml:"hosts"`
+	// Server is the implementation where there are several: s3's rustfs.
+	Server string `yaml:"server"`
+	// Connection names the connection of a managed dependency.
+	Connection string `yaml:"connection"`
+	// Realms are Keycloak's realms made from the model (reasonr-auth
+	// realm), relative to the platform.
+	Realms []string `yaml:"realms"`
+}
+
+// Service is a process of the product's own: placed with the engine.
+type Service struct {
+	Image string            `yaml:"image"`
+	Port  int               `yaml:"port"`
+	Args  []string          `yaml:"args"`
+	Env   map[string]string `yaml:"env"`
+}
+
+// Connection is what a placed dependency gives its users: an address, a
+// CA, a reference to the secret with the credentials.
+type Connection struct {
+	Address string `yaml:"address"`
+	CA      string `yaml:"ca"`
+	Secret  string `yaml:"secret"`
+}
+
+// Domains are the public names.
+type Domains struct {
+	App string `yaml:"app"`
+	SSO string `yaml:"sso"`
+}
+
+// Backup is the recovery targets.
+type Backup struct {
+	RPO string `yaml:"rpo"`
+	RTO string `yaml:"rto"`
+}
+
+// Inventory is the hosts of the Ansible ways: inventory.yaml.
+type Inventory struct {
+	Hosts map[string]Host `yaml:"hosts"`
+}
+
+// Host is a host and how Ansible reaches it.
+type Host struct {
+	Address string `yaml:"address"`
+	User    string `yaml:"user"`
+	Port    int    `yaml:"port"`
+	// OS is the distribution: debian-13, rocky-10.
+	OS string `yaml:"os"`
+	// SSH is where Ansible reaches the host when it is not Address
+	// (host:port; a local virtual machine's forwarded port).
+	SSH string `yaml:"ssh"`
+	// Key is the private key Ansible uses.
+	Key string `yaml:"key"`
+}
+
+// Load reads the environment name of the platform in root.
+func Load(root, name string) (*Environment, error) {
+	dir := filepath.Join(root, "deploy", "environments", name)
+	var merged map[string]any
+	for _, f := range []string{filepath.Join(root, "deploy", "defaults.yaml"), filepath.Join(dir, "environment.yaml")} {
+		data, err := os.ReadFile(f)
+		if err != nil {
+			if os.IsNotExist(err) && strings.HasSuffix(f, "defaults.yaml") {
+				continue
+			}
+			return nil, err
+		}
+		var m map[string]any
+		if err := yaml.Unmarshal(data, &m); err != nil {
+			return nil, fmt.Errorf("%s: %v", f, err)
+		}
+		merged = merge(merged, m)
+	}
+	data, _ := yaml.Marshal(merged)
+	e := &Environment{Name: name, Dir: dir, Root: root}
+	dec := yaml.NewDecoder(strings.NewReader(string(data)))
+	dec.KnownFields(true)
+	if err := dec.Decode(e); err != nil {
+		return nil, fmt.Errorf("%s: %v", filepath.Join(dir, "environment.yaml"), err)
+	}
+	if e.Engine.Config == "" {
+		e.Engine.Config = "engine.yaml"
+	}
+	if len(e.Engine.Roles) == 0 {
+		e.Engine.Roles = map[string]int{"": 1}
+	}
+	if data, err := os.ReadFile(filepath.Join(dir, "inventory.yaml")); err == nil {
+		var inv Inventory
+		if err := yaml.Unmarshal(data, &inv); err != nil {
+			return nil, fmt.Errorf("%s: %v", filepath.Join(dir, "inventory.yaml"), err)
+		}
+		e.Inventory = &inv
+	}
+	return e, nil
+}
+
+// List is the environments of the platform in root.
+func List(root string) ([]string, error) {
+	entries, err := os.ReadDir(filepath.Join(root, "deploy", "environments"))
+	if err != nil {
+		return nil, err
+	}
+	var names []string
+	for _, en := range entries {
+		if en.IsDir() {
+			names = append(names, en.Name())
+		}
+	}
+	sort.Strings(names)
+	return names, nil
+}
+
+// merge lays b over a: maps merge key by key, anything else is replaced.
+func merge(a, b map[string]any) map[string]any {
+	if a == nil {
+		return b
+	}
+	out := map[string]any{}
+	for k, v := range a {
+		out[k] = v
+	}
+	for k, v := range b {
+		if bm, ok := v.(map[string]any); ok {
+			if am, ok := out[k].(map[string]any); ok {
+				out[k] = merge(am, bm)
+				continue
+			}
+		}
+		out[k] = v
+	}
+	return out
+}
+
+// ConfigFile is the engine's configuration file.
+func (e *Environment) ConfigFile() string {
+	if filepath.IsAbs(e.Engine.Config) {
+		return e.Engine.Config
+	}
+	return filepath.Join(e.Dir, e.Engine.Config)
+}
+
+// Names are the dependencies' names, sorted.
+func (e *Environment) Names() []string {
+	var names []string
+	for n := range e.Dependencies {
+		names = append(names, n)
+	}
+	sort.Strings(names)
+	return names
+}
+
+// RoleNames are the engine's roles, sorted.
+func (e *Environment) RoleNames() []string {
+	var names []string
+	for n := range e.Engine.Roles {
+		names = append(names, n)
+	}
+	sort.Strings(names)
+	return names
+}
+
+// HasSecret reports whether secrets.yaml names a secret.
+func (e *Environment) HasSecret(name string) bool {
+	data, err := os.ReadFile(filepath.Join(e.Dir, "secrets.yaml"))
+	if err != nil {
+		return false
+	}
+	var m map[string]any
+	if yaml.Unmarshal(data, &m) != nil {
+		return false
+	}
+	_, ok := m[name]
+	return ok
+}
+
+// Path is a path of the description, relative to the platform.
+func (e *Environment) Path(p string) string {
+	if p == "" || filepath.IsAbs(p) {
+		return p
+	}
+	if strings.HasPrefix(p, "~/") {
+		home, _ := os.UserHomeDir()
+		return filepath.Join(home, p[2:])
+	}
+	abs, _ := filepath.Abs(filepath.Join(e.Root, p))
+	return abs
+}

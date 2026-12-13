@@ -1,0 +1,9 @@
+engine: stateless
+stores:
+  main: {type: postgres, dsn_env: REASONR_DSN}
+state: main
+crypto:
+  kms: {type: vault, address: "https://vault:8200", key: acme, token_env: VAULT_TOKEN}
+auth:
+  - type: oidc
+    issuer: https://sso.acme.example.com/realms/{tenant}

@@ -1,0 +1,414 @@
+// Package render turns an environment's description into what applies it.
+// The Ansible ways (compose, systemd) get an inventory with a group per
+// part, the variables of each part (its mode, version, the connections it
+// gives and takes) and a playbook of the collection reasonr.platform's
+// roles; Ansible run by the pipeline applies them.
+package render
+
+import (
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/x509"
+	"encoding/base64"
+	"encoding/hex"
+	"encoding/pem"
+	"fmt"
+	"os"
+	"path/filepath"
+	"regexp"
+	"sort"
+	"strconv"
+	"strings"
+
+	"gopkg.in/yaml.v3"
+
+	"github.com/tycheg/reasonr-deploy/internal/env"
+)
+
+// refRe is a reference in engine.env.
+var refRe = regexp.MustCompile(`\$\{(connections|secrets)\.([A-Za-z0-9_-]+)\}`)
+
+// Ports are where each part listens on its host.
+var Ports = map[string]int{
+	"postgres": 5432,
+	"mongodb":  27017,
+	"kafka":    9092,
+	"vault":    8200,
+	"keycloak": 8180,
+	"s3":       9000,
+	"engine":   8080,
+}
+
+// Secret is a reference in secrets.yaml: the value comes from the
+// controller's environment, a file, or Vault, never from the repository.
+type Secret struct {
+	Env   string `yaml:"env"`
+	File  string `yaml:"file"`
+	Vault string `yaml:"vault"` // path#key
+	// Generate is how reasonr-deploy secrets makes the file when it is
+	// missing (a local or a scratch environment): random (24 random bytes
+	// in hex), key32 (32 random bytes in base64: the session's key) or p256
+	// (an EC P-256 private key, PKCS #8 PEM: the engine's key for its
+	// integrations).
+	Generate string `yaml:"generate"`
+
+	file string // File resolved against the platform
+}
+
+// lookup is the Ansible expression that reads a secret.
+func (s Secret) lookup() (string, error) {
+	if s.file == "" {
+		s.file = s.File
+	}
+	switch {
+	case s.Env != "":
+		return fmt.Sprintf("{{ lookup('ansible.builtin.env', '%s') }}", s.Env), nil
+	case s.File != "":
+		// A file a role writes (Vault's token) is missing until it runs.
+		return fmt.Sprintf("{{ lookup('ansible.builtin.file', '%s', errors='ignore') | default('', true) }}", s.file), nil
+	case s.Vault != "":
+		path, key, _ := strings.Cut(s.Vault, "#")
+		return fmt.Sprintf("{{ lookup('community.hashi_vault.vault_kv2_get', '%s').secret['%s'] }}", path, key), nil
+	}
+	return "", fmt.Errorf("a secret names env, file or vault")
+}
+
+// Secrets reads the environment's secrets.yaml.
+func Secrets(e *env.Environment) (map[string]Secret, error) {
+	data, err := os.ReadFile(filepath.Join(e.Dir, "secrets.yaml"))
+	if os.IsNotExist(err) {
+		return map[string]Secret{}, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	var s map[string]Secret
+	if err := yaml.Unmarshal(data, &s); err != nil {
+		return nil, fmt.Errorf("secrets.yaml: %v", err)
+	}
+	for k, v := range s {
+		v.file = e.Path(v.File)
+		s[k] = v
+	}
+	return s, nil
+}
+
+// Generate makes the files of the secrets marked generate that are
+// missing, each a random value readable by the user alone; it returns the
+// files made.
+func Generate(e *env.Environment) ([]string, error) {
+	secrets, err := Secrets(e)
+	if err != nil {
+		return nil, err
+	}
+	var made []string
+	for _, name := range sortedKeys(secrets) {
+		s := secrets[name]
+		if s.Generate == "" || s.file == "" {
+			continue
+		}
+		if _, err := os.Stat(s.file); err == nil {
+			continue
+		}
+		var value []byte
+		switch s.Generate {
+		case "random":
+			buf := make([]byte, 24)
+			if _, err := rand.Read(buf); err != nil {
+				return nil, err
+			}
+			value = []byte(hex.EncodeToString(buf))
+		case "key32":
+			buf := make([]byte, 32)
+			if _, err := rand.Read(buf); err != nil {
+				return nil, err
+			}
+			value = []byte(base64.StdEncoding.EncodeToString(buf))
+		case "p256":
+			key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+			if err != nil {
+				return nil, err
+			}
+			der, err := x509.MarshalPKCS8PrivateKey(key)
+			if err != nil {
+				return nil, err
+			}
+			value = pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: der})
+		default:
+			return nil, fmt.Errorf("secrets.yaml %s: generate %q: random, key32 or p256", name, s.Generate)
+		}
+		if err := os.MkdirAll(filepath.Dir(s.file), 0o700); err != nil {
+			return nil, err
+		}
+		if err := os.WriteFile(s.file, value, 0o600); err != nil {
+			return nil, err
+		}
+		made = append(made, s.file)
+	}
+	return made, nil
+}
+
+func sortedKeys(m map[string]Secret) []string {
+	var keys []string
+	for k := range m {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	return keys
+}
+
+// Connection is the address a part gives its users: a placed one by its
+// name and port (the name resolves to its host through extra_hosts, so an
+// environment's engine.yaml names it the same on any host); a managed one's
+// address is declared.
+func Connection(e *env.Environment, part string) string {
+	if d := e.Dependencies[part]; d != nil && d.Placement == env.Managed {
+		if c := e.Connections[d.Connection]; c != nil {
+			return c.Address
+		}
+		return ""
+	}
+	if part != "engine" && e.Dependencies[part] == nil {
+		return ""
+	}
+	return fmt.Sprintf("%s:%d", part, Ports[part])
+}
+
+// ExtraHosts maps the placed parts' names and the environment's domains to
+// their hosts' addresses: what every container of the environment resolves.
+func ExtraHosts(e *env.Environment) []string {
+	if e.Inventory == nil {
+		return nil
+	}
+	addr := func(hosts []string) string {
+		if len(hosts) == 0 {
+			return ""
+		}
+		return e.Inventory.Hosts[hosts[0]].Address
+	}
+	var out []string
+	for _, name := range e.Names() {
+		d := e.Dependencies[name]
+		if d.Placement == env.Compose || d.Placement == env.Systemd {
+			if a := addr(d.Hosts); a != "" {
+				out = append(out, name+":"+a)
+			}
+		}
+	}
+	if a := addr(e.Engine.Hosts); a != "" {
+		out = append(out, "engine:"+a)
+		if h := hostOf(e.Domains.App); h != "" {
+			out = append(out, h+":"+a)
+		}
+	}
+	if d := e.Dependencies["keycloak"]; d != nil {
+		if h, a := hostOf(e.Domains.SSO), addr(d.Hosts); h != "" && a != "" {
+			out = append(out, h+":"+a)
+		}
+	}
+	return out
+}
+
+func hostOf(u string) string {
+	u = strings.TrimPrefix(strings.TrimPrefix(u, "https://"), "http://")
+	if i := strings.IndexAny(u, ":/"); i >= 0 {
+		u = u[:i]
+	}
+	return u
+}
+
+// Ansible writes the inventory, the variables and the playbook of an
+// environment deployed by Ansible into out.
+func Ansible(e *env.Environment, out string) ([]string, error) {
+	if e.Deploy != env.Compose && e.Deploy != env.Systemd {
+		return nil, fmt.Errorf("the environment deploys by %s, not by Ansible", e.Deploy)
+	}
+	secrets, err := Secrets(e)
+	if err != nil {
+		return nil, err
+	}
+	if err := os.MkdirAll(filepath.Join(out, "group_vars"), 0o755); err != nil {
+		return nil, err
+	}
+	// The inventory: every host, a group per part placed on hosts.
+	groups := map[string][]string{"engine": e.Engine.Hosts}
+	for _, name := range e.Names() {
+		d := e.Dependencies[name]
+		if d.Placement == env.Compose || d.Placement == env.Systemd {
+			groups[name] = d.Hosts
+		}
+	}
+	all := map[string]any{}
+	hostVars := map[string]any{}
+	var hostNames []string
+	for h := range e.Inventory.Hosts {
+		hostNames = append(hostNames, h)
+	}
+	sort.Strings(hostNames)
+	for _, h := range hostNames {
+		host := e.Inventory.Hosts[h]
+		v := map[string]any{"ansible_host": host.Address, "reasonr_address": host.Address}
+		if host.User != "" {
+			v["ansible_user"] = host.User
+		}
+		if host.Port != 0 {
+			v["ansible_port"] = host.Port
+		}
+		if host.SSH != "" {
+			h, p, _ := strings.Cut(host.SSH, ":")
+			v["ansible_host"] = h
+			if p != "" {
+				v["ansible_port"], _ = strconv.Atoi(p)
+			}
+		}
+		if host.Key != "" {
+			v["ansible_ssh_private_key_file"] = host.Key
+		}
+		hostVars[h] = v
+	}
+	children := map[string]any{}
+	for g, hs := range groups {
+		members := map[string]any{}
+		for _, h := range hs {
+			members[h] = nil
+		}
+		children["reasonr_"+g] = map[string]any{"hosts": members}
+	}
+	all["all"] = map[string]any{"hosts": hostVars, "children": children}
+	files := []string{}
+	write := func(name string, v any, head string) error {
+		data, err := yaml.Marshal(v)
+		if err != nil {
+			return err
+		}
+		file := filepath.Join(out, name)
+		files = append(files, file)
+		return os.WriteFile(file, append([]byte(head), data...), 0o644)
+	}
+	head := fmt.Sprintf("# Rendered by reasonr-deploy from deploy/environments/%s: do not edit.\n", e.Name)
+	if err := write("inventory.yml", all, head); err != nil {
+		return nil, err
+	}
+
+	// The variables: each part's mode and version, the connections.
+	vars := map[string]any{
+		"reasonr_environment": e.Name,
+		"reasonr_artifact":    map[string]any{"image": e.Artifact.Image, "archive": e.Artifact.Archive, "sha256": e.Artifact.SHA256},
+		"reasonr_domains":     map[string]any{"app": e.Domains.App, "sso": e.Domains.SSO},
+		"reasonr_tenants":     e.Tenants,
+	}
+	conns := map[string]any{}
+	for _, name := range append(e.Names(), "engine") {
+		if a := Connection(e, name); a != "" {
+			conns[name] = a
+		}
+	}
+	vars["reasonr_connections"] = conns
+	vars["reasonr_extra_hosts"] = ExtraHosts(e)
+	roles := map[string]any{}
+	for r, n := range e.Engine.Roles {
+		key := r
+		if key == "" {
+			key = "all"
+		}
+		roles[key] = n
+	}
+	config, err := os.ReadFile(e.ConfigFile())
+	if err != nil {
+		return nil, err
+	}
+	envVars := map[string]any{}
+	for k, v := range e.Engine.Env {
+		envVars[k] = refRe.ReplaceAllString(v, "{{ reasonr_$1['$2'] }}")
+	}
+	vars["reasonr_engine"] = map[string]any{
+		"env":    envVars,
+		"mode":   e.Deploy,
+		"roles":  roles,
+		"config": string(config),
+		"model":  e.Path(e.Artifact.Model),
+	}
+	mods, err := Modules(e.Path(e.Artifact.Model))
+	if err != nil {
+		return nil, err
+	}
+	vars["reasonr_modules"] = mods
+	var images []string
+	for _, f := range e.Artifact.Files {
+		images = append(images, e.Path(f))
+	}
+	vars["reasonr_images"] = images
+	services := map[string]any{}
+	for name, svc := range e.Services {
+		senv := map[string]any{}
+		for k, v := range svc.Env {
+			senv[k] = refRe.ReplaceAllString(v, "{{ reasonr_$1['$2'] }}")
+		}
+		services[name] = map[string]any{"image": svc.Image, "port": svc.Port, "args": svc.Args, "env": senv}
+	}
+	vars["reasonr_services"] = services
+	for _, name := range e.Names() {
+		d := e.Dependencies[name]
+		v := map[string]any{"mode": d.Placement, "version": d.Version}
+		if d.Server != "" {
+			v["server"] = d.Server
+		}
+		var realms []string
+		for _, r := range d.Realms {
+			realms = append(realms, e.Path(r))
+		}
+		if len(realms) > 0 {
+			v["realms"] = realms
+		}
+		vars["reasonr_"+name] = v
+	}
+	var secretNames []string
+	for n := range secrets {
+		secretNames = append(secretNames, n)
+	}
+	sort.Strings(secretNames)
+	sv := map[string]any{}
+	for _, n := range secretNames {
+		l, err := secrets[n].lookup()
+		if err != nil {
+			return nil, fmt.Errorf("secrets.yaml %s: %v", n, err)
+		}
+		sv[n] = l
+	}
+	vars["reasonr_secrets"] = sv
+	if err := write(filepath.Join("group_vars", "all.yml"), vars, head); err != nil {
+		return nil, err
+	}
+
+	// The playbook: Docker where a part runs in Compose, the dependencies,
+	// then Keycloak's realm and the engine, one host at a time.
+	order := []string{"postgres", "mongodb", "kafka", "vault", "s3", "keycloak"}
+	var plays []map[string]any
+	if e.Deploy == env.Compose {
+		plays = append(plays, map[string]any{
+			"name":  "Docker",
+			"hosts": "all",
+			"roles": []string{"reasonr.platform.docker"},
+		})
+	}
+	for _, name := range order {
+		if _, ok := groups[name]; ok {
+			plays = append(plays, map[string]any{
+				"name":  "the " + name,
+				"hosts": "reasonr_" + name,
+				"roles": []string{"reasonr.platform." + name},
+			})
+		}
+	}
+	plays = append(plays, map[string]any{
+		"name":   "the engine, one host at a time",
+		"hosts":  "reasonr_engine",
+		"serial": 1,
+		"roles":  []string{"reasonr.platform.engine"},
+	})
+	if err := write("site.yml", plays, head); err != nil {
+		return nil, err
+	}
+	return files, nil
+}

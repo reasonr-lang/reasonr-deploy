@@ -1,0 +1,3 @@
+---
+- name: The vault by its mode
+  ansible.builtin.include_tasks: "{{ reasonr_vault.mode | default('compose') }}.yml"

@@ -1,0 +1,3 @@
+---
+- name: The postgres by its mode
+  ansible.builtin.include_tasks: "{{ reasonr_postgres.mode | default('compose') }}.yml"

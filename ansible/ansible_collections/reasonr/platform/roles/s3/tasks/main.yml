@@ -1,0 +1,3 @@
+---
+- name: The s3 by its mode
+  ansible.builtin.include_tasks: "{{ reasonr_s3.mode | default('compose') }}.yml"

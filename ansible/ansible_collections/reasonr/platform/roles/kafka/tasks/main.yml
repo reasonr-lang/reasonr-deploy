@@ -1,0 +1,3 @@
+---
+- name: The kafka by its mode
+  ansible.builtin.include_tasks: "{{ reasonr_kafka.mode | default('compose') }}.yml"

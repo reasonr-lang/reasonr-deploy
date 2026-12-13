@@ -1,0 +1,21 @@
+# {{ ansible_managed }}
+# Keycloak on the PostgreSQL of the environment (its database keycloak),
+# the realms made from the model (reasonr-auth realm) imported at start.
+name: reasonr-keycloak
+services:
+  keycloak:
+    image: quay.io/keycloak/keycloak:{{ reasonr_keycloak.version }}
+    restart: unless-stopped
+    extra_hosts: {{ reasonr_extra_hosts | default([]) | to_json }}
+    command: ["start", "--import-realm", "--http-enabled=true", "--http-port=8180", "--hostname-strict=false", "--health-enabled=true"]
+    environment:
+      KC_DB: postgres
+      KC_DB_URL: "jdbc:postgresql://{{ reasonr_connections['postgres'] }}/keycloak"
+      KC_DB_USERNAME: reasonr
+      KC_DB_PASSWORD: "{{ reasonr_secrets['postgres-password'] }}"
+      KC_BOOTSTRAP_ADMIN_USERNAME: admin
+      KC_BOOTSTRAP_ADMIN_PASSWORD: "{{ reasonr_secrets['keycloak-admin-password'] }}"
+      KC_HOSTNAME: "{{ reasonr_domains.sso | default('http://' + reasonr_address + ':8180', true) }}"
+    ports: ["8180:8180"]
+    volumes: ["./realms:/opt/keycloak/data/import:ro"]
+    healthcheck: {test: ["CMD-SHELL", "exec 3<>/dev/tcp/127.0.0.1/9000 && printf 'GET /health/ready HTTP/1.0\\r\\n\\r\\n' >&3 && grep -q UP <&3"], interval: 5s, retries: 120}

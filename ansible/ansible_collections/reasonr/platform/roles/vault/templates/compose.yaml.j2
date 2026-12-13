@@ -1,0 +1,19 @@
+# {{ ansible_managed }}
+# Vault with its raft storage on the host; initialised and unsealed by the
+# role, the unseal key kept out of the host (reasonr_vault.unseal_file on
+# the controller). The transit key "reasonr" is the KMS's master key.
+name: reasonr-vault
+services:
+  vault:
+    image: hashicorp/vault:{{ reasonr_vault.version }}
+    restart: unless-stopped
+    extra_hosts: {{ reasonr_extra_hosts | default([]) | to_json }}
+    command: ["server"]
+    cap_add: [IPC_LOCK]
+    environment:
+      VAULT_LOCAL_CONFIG: '{"storage": {"raft": {"path": "/vault/file", "node_id": "{{ inventory_hostname }}"}}, "listener": [{"tcp": {"address": "0.0.0.0:8200", "tls_disable": true}}], "api_addr": "http://{{ reasonr_address }}:8200", "cluster_addr": "http://{{ reasonr_address }}:8201", "disable_mlock": true, "ui": false}'
+    ports: ["8200:8200"]
+    volumes: ["data:/vault/file"]  # the image gives its user /vault/file
+    healthcheck: {test: ["CMD-SHELL", "wget -qO- 'http://127.0.0.1:8200/v1/sys/health?uninitcode=200&sealedcode=200' >/dev/null"], interval: 2s, retries: 60}
+volumes:
+  data: {}

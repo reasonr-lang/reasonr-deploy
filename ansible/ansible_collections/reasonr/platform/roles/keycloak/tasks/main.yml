@@ -1,0 +1,3 @@
+---
+- name: The keycloak by its mode
+  ansible.builtin.include_tasks: "{{ reasonr_keycloak.mode | default('compose') }}.yml"

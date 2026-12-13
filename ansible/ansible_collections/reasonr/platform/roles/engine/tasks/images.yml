@@ -1,0 +1,14 @@
+---
+- name: The image file on the host
+  ansible.builtin.copy:
+    src: "{{ image_file }}"
+    dest: "/opt/reasonr/engine/{{ image_file | basename }}"
+    mode: "0644"
+  become: true
+  register: copied
+
+- name: Loaded into Docker
+  ansible.builtin.command: "docker load -i /opt/reasonr/engine/{{ image_file | basename }}"
+  become: true
+  when: copied.changed
+  changed_when: true

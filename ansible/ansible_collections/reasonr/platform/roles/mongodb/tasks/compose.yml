@@ -1,0 +1,22 @@
+---
+- name: The mongodb's directory
+  ansible.builtin.file:
+    path: /opt/reasonr/mongodb
+    state: directory
+    mode: "0750"
+  become: true
+
+- name: The mongodb's Compose project
+  ansible.builtin.template:
+    src: compose.yaml.j2
+    dest: /opt/reasonr/mongodb/compose.yaml
+    mode: "0640"
+  become: true
+
+- name: The mongodb up, healthy
+  community.docker.docker_compose_v2:
+    project_src: /opt/reasonr/mongodb
+    state: present
+    wait: true
+    wait_timeout: 300
+  become: true

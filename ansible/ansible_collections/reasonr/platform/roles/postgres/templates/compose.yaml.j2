@@ -1,0 +1,18 @@
+# {{ ansible_managed }}
+name: reasonr-postgres
+services:
+  postgres:
+    image: postgres:{{ reasonr_postgres.version }}
+    restart: unless-stopped
+    extra_hosts: {{ reasonr_extra_hosts | default([]) | to_json }}
+    environment:
+      POSTGRES_USER: reasonr
+      POSTGRES_PASSWORD: "{{ reasonr_secrets['postgres-password'] }}"
+      POSTGRES_DB: reasonr
+    ports: ["5432:5432"]
+    # PostgreSQL 18+ keeps its data in a version subdirectory of one mount,
+    # so pg_upgrade --link works across a major update.
+    volumes: ["data:/var/lib/postgresql", "./init:/docker-entrypoint-initdb.d:ro"]
+    healthcheck: {test: ["CMD", "pg_isready", "-U", "reasonr"], interval: 2s, retries: 60}
+volumes:
+  data: {}

@@ -1,0 +1,3 @@
+engine:
+  roles: {api: 1, "timers,dispatch": 1}
+backup: {rpo: 5m, rto: 1h}

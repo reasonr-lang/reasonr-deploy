@@ -1,0 +1,22 @@
+---
+- name: The s3's directory
+  ansible.builtin.file:
+    path: /opt/reasonr/s3
+    state: directory
+    mode: "0750"
+  become: true
+
+- name: The s3's Compose project
+  ansible.builtin.template:
+    src: compose.yaml.j2
+    dest: /opt/reasonr/s3/compose.yaml
+    mode: "0640"
+  become: true
+
+- name: The s3 up, healthy
+  community.docker.docker_compose_v2:
+    project_src: /opt/reasonr/s3
+    state: present
+    wait: true
+    wait_timeout: 300
+  become: true
