@@ -1,0 +1,97 @@
+name: platform
+
+# The platform's pipeline (plan 0042 §5), reusable: the tools and the pinned
+# parts (make tools deps), then make check — the image, the configurations
+# against the model, the environments' descriptions, the tests. On main,
+# with publish, the image is pushed to ghcr.io by digest and signed
+# (cosign, keyless) with its SBOM. The caller grants packages: write and
+# id-token: write.
+
+on:
+  workflow_call:
+    inputs:
+      deploy-ref:
+        type: string
+        default: main
+      go:
+        type: string
+        default: "1.27.4"
+      dir:
+        description: the part's directory (a project of one repository)
+        type: string
+        default: "."
+      node:
+        type: string
+        default: "26.13.1"
+      postgres:
+        description: a PostgreSQL service for the tests (REASONR_TEST_POSTGRES)
+        type: boolean
+        default: false
+      image:
+        description: the image make check builds, pushed on main as ghcr.io/<owner>/<name>
+        type: string
+        default: ""
+      publish:
+        type: boolean
+        default: false
+      targets:
+        description: the Makefile's targets after make tools deps
+        type: string
+        default: check
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: ${{ inputs.postgres && 'postgres:19' || '' }}
+        env:
+          POSTGRES_USER: reasonr
+          POSTGRES_PASSWORD: reasonr
+          POSTGRES_DB: reasonr
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U reasonr" --health-interval 2s --health-timeout 5s --health-retries 20
+    env:
+      REASONR_TEST_POSTGRES: ${{ inputs.postgres && 'postgres://reasonr:reasonr@localhost:5432/reasonr' || '' }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/checkout@v7
+        with:
+          repository: tycheg/reasonr-deploy
+          ref: ${{ inputs.deploy-ref }}
+          path: .reasonr-deploy
+      - uses: actions/setup-go@v7
+        with:
+          go-version: ${{ inputs.go }}
+          cache: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version: ${{ inputs.node }}
+      - name: the tools, the parts, the checks
+        run: cd "${{ inputs.dir }}" && "$GITHUB_WORKSPACE/.reasonr-deploy/ci/platform.sh"
+        env:
+          TARGETS: ${{ inputs.targets }}
+      - name: the image, by digest, with its SBOM and provenance
+        if: inputs.publish && inputs.image != '' && github.event_name == 'push' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+        env:
+          IMAGE: ${{ inputs.image }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          echo "$GH_TOKEN" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
+          name="ghcr.io/${{ github.repository_owner }}/$(basename "${IMAGE%%:*}")"
+          # BuildKit attaches the SBOM and the provenance of what it builds:
+          # the checked image, pushed as is, rebuilt on top of itself.
+          docker tag "$IMAGE" "$name:checked-${{ github.sha }}"
+          docker push -q "$name:checked-${{ github.sha }}"
+          docker buildx create --use >/dev/null
+          echo "FROM $name:checked-${{ github.sha }}" | docker buildx build --sbom=true --provenance=mode=max \
+            -t "$name:${{ github.sha }}" --metadata-file "$RUNNER_TEMP/image.json" --push -
+          echo "DIGEST=$name@$(jq -r '."containerimage.digest"' "$RUNNER_TEMP/image.json")" >> "$GITHUB_ENV"
+      - uses: sigstore/cosign-installer@v4.1.4
+        if: env.DIGEST != ''
+      - name: signed (cosign, keyless)
+        if: env.DIGEST != ''
+        run: |
+          cosign sign --yes "$DIGEST"
+          echo "image: $DIGEST" >> "$GITHUB_STEP_SUMMARY"

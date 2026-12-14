@@ -1,0 +1,88 @@
+name: deploy
+
+# An environment deployed from the platform (plan 0042 §5), reusable. In
+# Kubernetes the engine's image with the model is pushed to ghcr.io by
+# digest and the environment rendered into the GitOps repository, which
+# Argo CD applies; a pull request's preview (preview: pr-12) gets its own
+# namespace, removed with stop: true. In Compose or Linux services the
+# collection's playbook runs. The caller grants packages: write.
+
+on:
+  workflow_call:
+    inputs:
+      deploy-ref:
+        type: string
+        default: main
+      go:
+        type: string
+        default: "1.27.4"
+      environment:
+        type: string
+        required: true
+      gitops:
+        description: the GitOps repository (https) the environment is rendered into
+        type: string
+        default: ""
+      gitops-repo:
+        description: the URL Argo CD reads it at (by default gitops)
+        type: string
+        default: ""
+      preview:
+        type: string
+        default: ""
+      stop:
+        type: boolean
+        default: false
+      build:
+        description: makes the artifact's image the engine's is built on (make ui images)
+        type: string
+        default: ""
+    secrets:
+      gitops-token:
+        required: false
+      kubeconfig:
+        description: a preview's secrets and the root Application are applied with it
+        required: false
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    environment:
+      name: ${{ inputs.preview != '' && format('preview/{0}', inputs.preview) || inputs.environment }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/checkout@v7
+        with:
+          repository: tycheg/reasonr-deploy
+          ref: ${{ inputs.deploy-ref }}
+          path: .reasonr-deploy
+      - uses: actions/setup-go@v7
+        with:
+          go-version: ${{ inputs.go }}
+          cache: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version: "26.13.1"
+      - name: the tools and the pinned parts
+        run: make tools deps && echo "$(go env GOPATH)/bin" >> "$GITHUB_PATH"
+      - name: deploy
+        env:
+          GH_TOKEN: ${{ github.token }}
+          KUBECONFIG_DATA: ${{ secrets.kubeconfig }}
+          ENVIRONMENT: ${{ inputs.environment }}
+          REASONR_DEPLOY_DIR: ${{ github.workspace }}/.reasonr-deploy
+          GITOPS_URL: ${{ inputs.gitops }}
+          GITOPS_REPO: ${{ inputs.gitops-repo }}
+          GITOPS_TOKEN: ${{ secrets.gitops-token }}
+          PREVIEW: ${{ inputs.preview }}
+          STOP: ${{ inputs.stop }}
+          PUSH: "true"
+          REGISTRY: ghcr.io/${{ github.repository_owner }}
+          BUILD: ${{ inputs.build }}
+        run: |
+          echo "$GH_TOKEN" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
+          if [ -n "$KUBECONFIG_DATA" ]; then
+            printf '%s' "$KUBECONFIG_DATA" > "$RUNNER_TEMP/kubeconfig"
+            export KUBECONFIG="$RUNNER_TEMP/kubeconfig"
+          fi
+          .reasonr-deploy/ci/deploy.sh

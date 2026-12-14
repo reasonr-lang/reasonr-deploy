@@ -63,14 +63,48 @@ func TestKubernetes(t *testing.T) {
 	t.Setenv("ACME_PG_PASSWORD", "pg-secret")
 	t.Setenv("ACME_VAULT_TOKEN", "vault-secret")
 	t.Setenv("ACME_S3_ACCESS", "s3-access")
-	if _, err := KubernetesSecrets(e); err == nil || !strings.Contains(err.Error(), "ACME_S3_SECRET") {
+	if _, err := KubernetesSecrets(e, ""); err == nil || !strings.Contains(err.Error(), "ACME_S3_SECRET") {
 		t.Fatalf("a missing secret: %v", err)
 	}
 	t.Setenv("ACME_S3_SECRET", "s3-secret")
-	data, err := KubernetesSecrets(e)
+	data, err := KubernetesSecrets(e, "")
 	if err != nil {
 		t.Fatal(err)
 	}
 	has("the secrets", string(data), "kind: Namespace", "name: reasonr-secrets", "namespace: reasonr-staging-k8s",
 		"postgres-password: pg-secret", "vault-token: vault-secret", "type: kubernetes.io/basic-auth", "password: pg-secret")
+}
+
+// TestKubernetesPreview: a pull request's preview is the environment in its
+// own namespace, its Applications renamed, the cluster's CloudNativePG
+// shared, the engine's image the one given.
+func TestKubernetesPreview(t *testing.T) {
+	e, err := env.Load("../check/testdata/platform", "staging-k8s")
+	if err != nil {
+		t.Fatal(err)
+	}
+	out := t.TempDir()
+	if _, err := Kubernetes(e, out, GitOps{Repo: "https://git.example.com/acme/gitops", Path: "previews/pr-7",
+		Image: "registry.example.com/acme-app@sha256:abc", Preview: "pr-7"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(out, "apps/00-staging-k8s-pr-7-cnpg.yaml")); err == nil {
+		t.Error("a preview installs CloudNativePG again")
+	}
+	data, err := os.ReadFile(filepath.Join(out, "env/40-engine.yaml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{"namespace: reasonr-staging-k8s-pr-7", "image: registry.example.com/acme-app@sha256:abc"} {
+		if !strings.Contains(string(data), want) {
+			t.Errorf("no %q in the preview's engine:\n%s", want, data)
+		}
+	}
+	root, _ := os.ReadFile(filepath.Join(out, "argocd/root.yaml"))
+	if !strings.Contains(string(root), "name: staging-k8s-pr-7-root") || !strings.Contains(string(root), "path: previews/pr-7/apps") {
+		t.Errorf("the preview's root:\n%s", root)
+	}
+	if e.Name != "staging-k8s" {
+		t.Errorf("the environment was renamed: %s", e.Name)
+	}
 }

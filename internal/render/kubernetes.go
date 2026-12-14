@@ -17,6 +17,13 @@ import (
 // its revision and the path of the rendered directory in it.
 type GitOps struct {
 	Repo, Revision, Path string
+	// Image is the engine's image, by digest or a tag of this build, in
+	// place of the artifact's (reasonr-deploy image); "" — the artifact's.
+	Image string
+	// Preview names a pull request's preview environment: the environment
+	// renamed <env>-<preview> in its own namespace, sharing the cluster's
+	// operators with the environment (CloudNativePG is cluster-wide).
+	Preview string
 }
 
 // The operators' versions (plan 0042 §6): the charts and manifests Argo
@@ -42,6 +49,9 @@ const (
 func Kubernetes(e *env.Environment, out string, g GitOps) ([]string, error) {
 	if e.Deploy != env.Kubernetes {
 		return nil, fmt.Errorf("the environment deploys by %s, not by Kubernetes", e.Deploy)
+	}
+	if g.Preview != "" {
+		e = e.Preview(g.Preview)
 	}
 	secrets, err := Secrets(e)
 	if err != nil {
@@ -78,8 +88,11 @@ func Kubernetes(e *env.Environment, out string, g GitOps) ([]string, error) {
 		sync := map[string]any{"automated": map[string]any{"prune": true, "selfHeal": true}, "syncOptions": append([]string{"CreateNamespace=true"}, opts...)}
 		return map[string]any{
 			"apiVersion": "argoproj.io/v1alpha1", "kind": "Application",
+			// Deleting an Application deletes what it applied: the root, the
+			// environment (a preview's end).
 			"metadata": map[string]any{"name": e.Name + "-" + name, "namespace": "argocd",
-				"annotations": map[string]any{"argocd.argoproj.io/sync-wave": strconv.Itoa(wave)}},
+				"annotations": map[string]any{"argocd.argoproj.io/sync-wave": strconv.Itoa(wave)},
+				"finalizers":  []any{"resources-finalizer.argocd.argoproj.io"}},
 			"spec": map[string]any{"project": "default", "source": source,
 				"destination": map[string]any{"server": "https://kubernetes.default.svc", "namespace": namespace}, "syncPolicy": sync},
 		}
@@ -90,7 +103,7 @@ func Kubernetes(e *env.Environment, out string, g GitOps) ([]string, error) {
 		return nil, err
 	}
 	apps := []any{}
-	if d := e.Dependencies["postgres"]; d != nil && d.Placement == env.Kubernetes {
+	if d := e.Dependencies["postgres"]; d != nil && d.Placement == env.Kubernetes && g.Preview == "" {
 		apps = append(apps, app("cnpg", "cnpg-system", -2, map[string]any{"repoURL": "https://cloudnative-pg.github.io/charts", "chart": "cloudnative-pg", "targetRevision": cnpgChart}, "ServerSideApply=true"))
 	}
 	if d := e.Dependencies["keycloak"]; d != nil && d.Placement == env.Kubernetes {
@@ -198,7 +211,7 @@ func Kubernetes(e *env.Environment, out string, g GitOps) ([]string, error) {
 	if err != nil {
 		return nil, err
 	}
-	image := appImage(e.Artifact.Image)
+	image := cmpOr(g.Image, appImage(e.Artifact.Image))
 	var envs []any
 	for _, name := range sortedKeys(secrets) {
 		envs = append(envs, map[string]any{"name": secretVar(name), "valueFrom": secretRef(name)})
@@ -377,10 +390,14 @@ func copyDir(src, dst string) error {
 // the values read from their references, never kept in the GitOps
 // repository: reasonr-secrets, a key a secret, and postgres-reasonr, the
 // PostgreSQL user's (basic-auth, CloudNativePG's). reasonr-deploy secrets
-// --kubernetes prints them for kubectl apply.
-func KubernetesSecrets(e *env.Environment) ([]byte, error) {
+// --kubernetes prints them for kubectl apply; a preview's, in its
+// namespace, are the environment's.
+func KubernetesSecrets(e *env.Environment, preview string) ([]byte, error) {
 	if e.Deploy != env.Kubernetes {
 		return nil, fmt.Errorf("the environment deploys by %s, not by Kubernetes", e.Deploy)
+	}
+	if preview != "" {
+		e = e.Preview(preview)
 	}
 	secrets, err := Secrets(e)
 	if err != nil {
@@ -415,4 +432,11 @@ func KubernetesSecrets(e *env.Environment) ([]byte, error) {
 		b.Write(out)
 	}
 	return []byte(b.String()), nil
+}
+
+func cmpOr(a, b string) string {
+	if a != "" {
+		return a
+	}
+	return b
 }
