@@ -14,6 +14,8 @@
     src: "{{ reasonr_engine.model }}/"
     dest: /opt/reasonr/engine/model/
     delete: true
+    # The connection's SSH arguments too (an inventory's jump host).
+    use_ssh_args: true
     perms: false
     rsync_opts: ["--exclude=.git"]
   become: true
@@ -34,6 +36,7 @@
     src: "{{ item.dir }}/"
     dest: "/opt/reasonr/engine/modules/{{ index }}/"
     delete: true
+    use_ssh_args: true
     # The module cache is read-only: its modes are not copied, so the copy
     # stays readable and a second run changes nothing.
     perms: false
