@@ -261,7 +261,10 @@ func hostOf(u string) string {
 // Ansible writes the inventory, the variables and the playbook of an
 // environment deployed by Ansible into out.
 func Ansible(e *env.Environment, out string) ([]string, error) {
-	if e.Deploy != env.Compose && e.Deploy != env.Systemd {
+	// A Kubernetes environment's parts on hosts (C2) are Ansible's too: its
+	// playbook places them and not the engine.
+	hostedOnly := e.Deploy == env.Kubernetes
+	if e.Deploy != env.Compose && e.Deploy != env.Systemd && !hostedOnly {
 		return nil, fmt.Errorf("the environment deploys by %s, not by Ansible", e.Deploy)
 	}
 	secrets, err := Secrets(e)
@@ -272,7 +275,10 @@ func Ansible(e *env.Environment, out string) ([]string, error) {
 		return nil, err
 	}
 	// The inventory: every host, a group per part placed on hosts.
-	groups := map[string][]string{"engine": e.Engine.Hosts}
+	groups := map[string][]string{}
+	if !hostedOnly {
+		groups["engine"] = e.Engine.Hosts
+	}
 	for _, name := range e.Names() {
 		d := e.Dependencies[name]
 		if d.Placement == env.Compose || d.Placement == env.Systemd {
@@ -468,7 +474,7 @@ func Ansible(e *env.Environment, out string) ([]string, error) {
 	// The S3 first: PostgreSQL archives its WAL there from its start.
 	order := []string{"s3", "postgres", "mongodb", "kafka", "vault", "keycloak"}
 	var plays []map[string]any
-	if e.Deploy == env.Systemd {
+	if e.Deploy == env.Systemd || hostedOnly {
 		plays = append(plays, map[string]any{
 			"name":  "the parts' names",
 			"hosts": "all",
@@ -494,14 +500,16 @@ func Ansible(e *env.Environment, out string) ([]string, error) {
 			})
 		}
 	}
-	plays = append(plays, map[string]any{
-		"name":   "the engine, one host at a time",
-		"hosts":  "reasonr_engine",
-		"serial": 1,
-		"roles":  []string{"reasonr.platform.engine"},
-	})
+	if !hostedOnly {
+		plays = append(plays, map[string]any{
+			"name":   "the engine, one host at a time",
+			"hosts":  "reasonr_engine",
+			"serial": 1,
+			"roles":  []string{"reasonr.platform.engine"},
+		})
+	}
 	// The backups (plan 0042 §8), where the environment has its S3.
-	if _, ok := groups["s3"]; ok {
+	if _, ok := groups["s3"]; ok && !hostedOnly {
 		if _, ok := groups["postgres"]; ok {
 			plays = append(plays, map[string]any{
 				"name":  "the backups",

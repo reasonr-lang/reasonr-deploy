@@ -1,0 +1,10 @@
+deploy: kubernetes
+artifact: {image: "ghcr.io/acme/acme-app:1.0.0"}
+engine:
+  config: ../staging/engine.yaml
+  roles: {api: 2}
+  env:
+    REASONR_DSN: "postgres://acme:${secrets.postgres-password}@${connections.postgres}/acme?target_session_attrs=read-write"
+dependencies:
+  postgres: {placement: systemd, version: "19", hosts: [db1, db2, db3]}
+  keycloak: {placement: kubernetes, version: "26.5"}

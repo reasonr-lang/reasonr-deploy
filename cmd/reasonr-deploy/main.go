@@ -199,6 +199,13 @@ func renderCmd(args []string, stdout, stderr io.Writer) int {
 			g.Restore = &render.Restore{From: from.Name, To: *restoreTo, Since: p.Since.Format(time.RFC3339), JournalEnv: p.JournalEnv, Tenants: p.Tenants}
 		}
 		files, err = render.Kubernetes(e, *out, g)
+		// Its parts on hosts (C2): the collection's playbook beside, out of
+		// the GitOps repository.
+		if err == nil && hostsParts(e) {
+			var more []string
+			more, err = render.Ansible(e, filepath.Join(*root, ".deploy", e.Name+"-hosts"))
+			files = append(files, more...)
+		}
 	} else {
 		files, err = render.Ansible(e, *out)
 	}
@@ -210,6 +217,17 @@ func renderCmd(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintln(stdout, f)
 	}
 	return 0
+}
+
+// hostsParts reports whether a Kubernetes environment places parts on
+// hosts.
+func hostsParts(e *env.Environment) bool {
+	for _, d := range e.Dependencies {
+		if d.Placement == env.Systemd || d.Placement == env.Compose {
+			return true
+		}
+	}
+	return false
 }
 
 func needsCmd(args []string, stdout, stderr io.Writer) int {

@@ -150,6 +150,45 @@ func Kubernetes(e *env.Environment, out string, g GitOps) ([]string, error) {
 		return map[string]any{"apiVersion": "v1", "kind": "Service", "metadata": meta(name, append(wave, 0)[0]),
 			"spec": map[string]any{"selector": selector, "ports": []any{map[string]any{"name": name, "port": port, "targetPort": port}}}}
 	}
+	// The parts on hosts (Compose, Linux services: a combination like C2):
+	// a Service without a selector by the name the configuration reaches
+	// each by, its endpoint the host as the cluster reaches it.
+	var hosted []any
+	for _, name := range e.Names() {
+		d := e.Dependencies[name]
+		if (d.Placement != env.Systemd && d.Placement != env.Compose) || len(d.Hosts) == 0 || e.Inventory == nil {
+			continue
+		}
+		svc := func(svcName, host string) {
+			h := e.Inventory.Hosts[host]
+			addr, port := h.Address, Ports[name]
+			if r := h.Reach; r != nil {
+				addr = cmpOr(r.Address, addr)
+				if p, ok := r.Ports[Ports[name]]; ok {
+					port = p
+				}
+			}
+			hosted = append(hosted,
+				map[string]any{"apiVersion": "v1", "kind": "Service", "metadata": meta(svcName, -2),
+					"spec": map[string]any{"ports": []any{map[string]any{"name": name, "port": Ports[name], "targetPort": port}}}},
+				map[string]any{"apiVersion": "discovery.k8s.io/v1", "kind": "EndpointSlice", "addressType": "IPv4",
+					"metadata": map[string]any{"name": svcName, "namespace": ns, "labels": map[string]any{"kubernetes.io/service-name": svcName},
+						"annotations": map[string]any{"argocd.argoproj.io/sync-wave": "-2"}},
+					"endpoints": []any{map[string]any{"addresses": []any{addr}}},
+					"ports":     []any{map[string]any{"name": name, "port": port, "protocol": "TCP"}}})
+		}
+		svc(name, d.Hosts[0])
+		if len(d.Hosts) > 1 {
+			for i, h := range d.Hosts {
+				svc(fmt.Sprintf("%s-%d", name, i+1), h)
+			}
+		}
+	}
+	if len(hosted) > 0 {
+		if err := write("env/01-hosted.yaml", hosted...); err != nil {
+			return nil, err
+		}
+	}
 	s3Here := e.Dependencies["s3"] != nil && e.Dependencies["s3"].Placement == env.Kubernetes
 	backedUp := s3Here && g.Preview == "" && g.Restore == nil
 	if d := e.Dependencies["postgres"]; d != nil && d.Placement == env.Kubernetes {
@@ -224,9 +263,7 @@ func Kubernetes(e *env.Environment, out string, g GitOps) ([]string, error) {
 				// The stock image of the version: the operator takes an image
 				// it is given for one built already, unless told it is not.
 				"spec": map[string]any{"instances": 1, "image": "quay.io/keycloak/keycloak:" + d.Version, "startOptimized": false,
-					"db": map[string]any{"vendor": "postgres", "host": "postgres", "database": "keycloak",
-						"usernameSecret": map[string]any{"name": "postgres-reasonr", "key": "username"},
-						"passwordSecret": map[string]any{"name": "postgres-reasonr", "key": "password"}},
+					"db":       keycloakDB(e),
 					"http":     map[string]any{"httpEnabled": true, "httpPort": Ports["keycloak"]},
 					"hostname": map[string]any{"hostname": e.Domains.SSO, "strict": false},
 					"proxy":    map[string]any{"headers": "xforwarded"}}},
@@ -553,4 +590,18 @@ func cmpOr(a, b string) string {
 		return a
 	}
 	return b
+}
+
+// keycloakDB is Keycloak's database: the environment's PostgreSQL by its
+// name, or every member of a Patroni cluster (its primary).
+func keycloakDB(e *env.Environment) map[string]any {
+	db := map[string]any{"vendor": "postgres", "database": "keycloak",
+		"usernameSecret": map[string]any{"name": "postgres-reasonr", "key": "username"},
+		"passwordSecret": map[string]any{"name": "postgres-reasonr", "key": "password"}}
+	if c := Connection(e, "postgres"); strings.Contains(c, ",") {
+		db["url"] = "jdbc:postgresql://" + c + "/keycloak?targetServerType=primary"
+	} else {
+		db["host"] = "postgres"
+	}
+	return db
 }

@@ -174,3 +174,40 @@ func TestKubernetesRestore(t *testing.T) {
 		t.Errorf("the engine is not held:\n%s", engine)
 	}
 }
+
+// TestKubernetesHosted: an environment with the engine in Kubernetes and
+// PostgreSQL by Patroni on hosts (C2): the cluster reaches every member by
+// its name, a host behind NAT at its reach; Keycloak takes them all; the
+// hosts' parts get the collection's playbook, without the engine.
+func TestKubernetesHosted(t *testing.T) {
+	e, err := env.Load("../check/testdata/platform", "staging-hybrid")
+	if err != nil {
+		t.Fatal(err)
+	}
+	out := t.TempDir()
+	if _, err := Kubernetes(e, out, GitOps{Repo: "https://git.example.com/acme/gitops", Path: "hybrid"}); err != nil {
+		t.Fatal(err)
+	}
+	hosted, _ := os.ReadFile(filepath.Join(out, "env/01-hosted.yaml"))
+	for _, want := range []string{"name: postgres-2", "kind: EndpointSlice", "- 192.168.65.254", "port: 15432", "- 10.0.0.3", "kubernetes.io/service-name: postgres-3"} {
+		if !strings.Contains(string(hosted), want) {
+			t.Errorf("no %q in the hosted parts:\n%s", want, hosted)
+		}
+	}
+	engine, _ := os.ReadFile(filepath.Join(out, "env/40-engine.yaml"))
+	if !strings.Contains(string(engine), "@postgres-1:5432,postgres-2:5432,postgres-3:5432/acme?target_session_attrs=read-write") {
+		t.Errorf("the engine's DSN:\n%s", engine)
+	}
+	kc, _ := os.ReadFile(filepath.Join(out, "env/30-keycloak.yaml"))
+	if !strings.Contains(string(kc), "url: jdbc:postgresql://postgres-1:5432,postgres-2:5432,postgres-3:5432/keycloak?targetServerType=primary") {
+		t.Errorf("Keycloak's database:\n%s", kc)
+	}
+	hostsOut := t.TempDir()
+	if _, err := Ansible(e, hostsOut); err != nil {
+		t.Fatal(err)
+	}
+	site, _ := os.ReadFile(filepath.Join(hostsOut, "site.yml"))
+	if !strings.Contains(string(site), "vitabaks.autobase.deploy_pgcluster") || strings.Contains(string(site), "reasonr.platform.engine") {
+		t.Errorf("the hosts' playbook:\n%s", site)
+	}
+}

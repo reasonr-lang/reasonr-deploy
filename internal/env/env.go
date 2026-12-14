@@ -139,6 +139,16 @@ type Host struct {
 	SSH string `yaml:"ssh"`
 	// Key is the private key Ansible uses.
 	Key string `yaml:"key"`
+	// Reach is how a Kubernetes cluster reaches the host's parts when not
+	// at Address and their own ports (a local virtual machine behind NAT:
+	// the address of the host it runs on, the ports forwarded there).
+	Reach *Reach `yaml:"reach"`
+}
+
+// Reach is a host's address and ports as a cluster reaches them.
+type Reach struct {
+	Address string      `yaml:"address"`
+	Ports   map[int]int `yaml:"ports"` // a part's port → the port reached
 }
 
 // Load reads the environment name of the platform in root.
