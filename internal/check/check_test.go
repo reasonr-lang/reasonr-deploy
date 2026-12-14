@@ -109,6 +109,11 @@ func TestProblems(t *testing.T) {
 		{"systemd without the archive",
 			map[string]string{"environment.yaml": "deploy: compose => deploy: systemd"},
 			"error: artifact: systemd takes the archive, a downloaded one with its hash"},
+		{"a Patroni cluster over distributions",
+			map[string]string{
+				"environment.yaml": `postgres: {placement: compose, version: "19", hosts: [app1]} => postgres: {placement: systemd, version: "19", hosts: [app1, db2]}`,
+				"inventory.yaml":   "os: debian-13} => os: debian-13}\n  db2: {address: 192.168.5.16, os: rocky-10}"},
+			"error: dependencies.postgres: one cluster on hosts of one distribution, not app1 debian-13, db2 rocky-10"},
 		{"a role that is not one",
 			map[string]string{"environment.yaml": "  hosts: [app1]\n  env: =>   hosts: [app1]\n  roles: {web: 1}\n  env:"},
 			`error: engine.roles: "web" is not a role`},

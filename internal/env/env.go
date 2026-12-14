@@ -137,6 +137,11 @@ type Host struct {
 	// SSH is where Ansible reaches the host when it is not Address
 	// (host:port; a local virtual machine's forwarded port).
 	SSH string `yaml:"ssh"`
+	// Jump is the host Ansible goes through to reach Address on its own
+	// port ([user@]host:port; a local virtual machine's forwarded port), so
+	// the controller and the hosts reach each other alike (autobase's
+	// major update has the hosts copy to each other by SSH).
+	Jump string `yaml:"jump"`
 	// Key is the private key Ansible uses.
 	Key string `yaml:"key"`
 	// Reach is how a Kubernetes cluster reaches the host's parts when not

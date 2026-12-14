@@ -19,6 +19,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -316,6 +317,9 @@ func Ansible(e *env.Environment, out string) ([]string, error) {
 		if host.Key != "" {
 			v["ansible_ssh_private_key_file"] = host.Key
 		}
+		if host.Jump != "" {
+			v["ansible_ssh_common_args"] = jumpArgs(host)
+		}
 		hostVars[h] = v
 	}
 	children := map[string]any{}
@@ -338,7 +342,7 @@ func Ansible(e *env.Environment, out string) ([]string, error) {
 			}
 			return map[string]any{"hosts": m}
 		}
-		children["etcd_cluster"] = set(d.Hosts)
+		children["etcd_cluster"] = set(etcdHosts(e, d.Hosts))
 		children["master"] = set(d.Hosts[:1])
 		children["replica"] = set(d.Hosts[1:])
 		children["postgres_cluster"] = map[string]any{"children": map[string]any{"master": nil, "replica": nil}}
@@ -589,4 +593,42 @@ func archiveSum(e *env.Environment) string {
 		return ""
 	}
 	return hex.EncodeToString(h.Sum(nil))
+}
+
+// jumpArgs are the SSH arguments reaching host through its jump host.
+func jumpArgs(host env.Host) string {
+	user, addr, ok := strings.Cut(host.Jump, "@")
+	if !ok {
+		user, addr = host.User, host.Jump
+	}
+	args := "ssh -W %h:%p -q -o StrictHostKeyChecking=accept-new"
+	if h, p, ok := strings.Cut(addr, ":"); ok {
+		addr, args = h, args+" -p "+p
+	}
+	if host.Key != "" {
+		args += " -i " + host.Key
+	}
+	if user != "" {
+		addr = user + "@" + addr
+	}
+	return `-o ProxyCommand="` + args + " " + addr + `"`
+}
+
+// etcdHosts are Patroni's consensus: the cluster's hosts, and while they
+// are fewer than three, the other Linux services' hosts up to three, so a
+// two-member cluster keeps its quorum when one host goes.
+func etcdHosts(e *env.Environment, pg []string) []string {
+	hosts := append([]string(nil), pg...)
+	for _, name := range e.Names() {
+		d := e.Dependencies[name]
+		if d.Placement != env.Systemd {
+			continue
+		}
+		for _, h := range d.Hosts {
+			if len(hosts) < 3 && !slices.Contains(hosts, h) {
+				hosts = append(hosts, h)
+			}
+		}
+	}
+	return hosts
 }

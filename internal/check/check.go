@@ -137,6 +137,9 @@ func Environment(e *env.Environment, manifest string) []Problem {
 			if d.Placement != env.Kubernetes {
 				hosts(e, "dependencies."+name, d.Hosts, errf)
 			}
+			if name == "postgres" && d.Placement == env.Systemd {
+				oneDistribution(e, d.Hosts, errf)
+			}
 			versions(name, d.Version, errf, warnf)
 		case env.Managed:
 			if d.Connection == "" {
@@ -229,6 +232,30 @@ func hosts(e *env.Environment, what string, list []string, errf func(string, ...
 		if _, ok := e.Inventory.Hosts[h]; !ok {
 			errf("%s: the host %s is not in inventory.yaml", what, h)
 		}
+	}
+}
+
+// oneDistribution refuses a Patroni cluster over distributions: its
+// replicas are physical copies, which a distribution's other collation
+// (glibc) can corrupt, and a major update copies the data directory to the
+// replicas at the same path.
+func oneDistribution(e *env.Environment, list []string, errf func(string, ...any)) {
+	if e.Inventory == nil {
+		return
+	}
+	seen := map[string]string{}
+	for _, h := range list {
+		if dist := e.Inventory.Hosts[h].OS; dist != "" {
+			seen[dist] = h
+		}
+	}
+	if len(seen) > 1 {
+		var each []string
+		for dist, h := range seen {
+			each = append(each, h+" "+dist)
+		}
+		sort.Strings(each)
+		errf("dependencies.postgres: one cluster on hosts of one distribution, not %s: replicas are physical copies, and another collation corrupts them", strings.Join(each, ", "))
 	}
 }
 
