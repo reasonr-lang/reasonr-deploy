@@ -1,0 +1,28 @@
+# The monthly drill (plan 0042 §8) as a GitLab CI/CD component: in a
+# scheduled pipeline, the environment's backups restored beside it, checked
+# (CHECK), timed and deleted by reasonr-deploy drill. Kubernetes takes the
+# CI/CD variables GITOPS_URL, GITOPS_TOKEN and KUBECONFIG (a file); Compose
+# and Linux services the hosts' SSH key.
+spec:
+  inputs:
+    stage:
+      default: deploy
+    image:
+      default: golang:1.27.4
+    deploy-repo:
+      default: https://github.com/tycheg/reasonr-deploy.git
+    deploy-ref:
+      default: main
+    environment:
+      description: the environment drilled
+---
+reasonr-drill:
+  stage: $[[ inputs.stage ]]
+  image: $[[ inputs.image ]]
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "schedule" && $REASONR_DRILL == "true"
+  script:
+    - rm -rf .reasonr-deploy && git clone -q --depth 1 --branch "$[[ inputs.deploy-ref ]]" "$[[ inputs.deploy-repo ]]" .reasonr-deploy
+    - make tools deps
+    - export PATH="$(go env GOPATH)/bin:$PATH" ANSIBLE_COLLECTIONS_PATH="$CI_PROJECT_DIR/.reasonr-deploy/ansible"
+    - go run -C .reasonr-deploy ./cmd/reasonr-deploy drill -C "$CI_PROJECT_DIR" "$[[ inputs.environment ]]"

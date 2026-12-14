@@ -1,0 +1,62 @@
+name: drill
+
+# The monthly drill (plan 0042 §8), reusable: the environment's backups
+# restored beside it, checked (CHECK), timed and deleted by reasonr-deploy
+# drill. The caller runs it on a schedule:
+#
+#   on: { schedule: [{ cron: "0 4 1 * *" }] }
+#   jobs:
+#     drill:
+#       uses: tycheg/reasonr-deploy/.github/workflows/drill.yml@v0.7.7
+#       with: { deploy-ref: v0.7.7, environment: staging-k8s, gitops: "${{ vars.GITOPS }}" }
+#       secrets: { gitops-token: "${{ secrets.GITOPS_TOKEN }}", kubeconfig: "${{ secrets.KUBECONFIG }}" }
+
+on:
+  workflow_call:
+    inputs:
+      deploy-ref:
+        type: string
+        default: main
+      go:
+        type: string
+        default: "1.27.4"
+      environment:
+        type: string
+        required: true
+      gitops:
+        type: string
+        default: ""
+    secrets:
+      gitops-token:
+        required: false
+      kubeconfig:
+        required: false
+
+jobs:
+  drill:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/checkout@v7
+        with:
+          repository: tycheg/reasonr-deploy
+          ref: ${{ inputs.deploy-ref }}
+          path: .reasonr-deploy
+      - uses: actions/setup-go@v7
+        with:
+          go-version: ${{ inputs.go }}
+          cache: false
+      - name: the tools and the pinned parts
+        run: make tools deps && echo "$(go env GOPATH)/bin" >> "$GITHUB_PATH"
+      - name: the drill
+        env:
+          KUBECONFIG_DATA: ${{ secrets.kubeconfig }}
+          GITOPS_URL: ${{ inputs.gitops }}
+          GITOPS_TOKEN: ${{ secrets.gitops-token }}
+          ANSIBLE_COLLECTIONS_PATH: ${{ github.workspace }}/.reasonr-deploy/ansible
+        run: |
+          if [ -n "$KUBECONFIG_DATA" ]; then
+            printf '%s' "$KUBECONFIG_DATA" > "$RUNNER_TEMP/kubeconfig"
+            export KUBECONFIG="$RUNNER_TEMP/kubeconfig"
+          fi
+          go run -C .reasonr-deploy ./cmd/reasonr-deploy drill -C "$GITHUB_WORKSPACE" "${{ inputs.environment }}"
