@@ -35,7 +35,7 @@ connections:
   kms: {address: "https://vault.example.com", secret: "vault:secret/acme#token"}
 ```
 
-`reasonr-deploy check` refuses a description that deploys a dependency the engine does not use or misses one it does, uses an adapter the manifest does not link, places a dependency where the engine's way cannot reach it (plan 0042 §4), names a host the inventory lacks, leaves a variable the engine reads unset, or names a secret `secrets.yaml` does not; it warns of a version outside the release's support matrix.
+`reasonr-deploy check` refuses a description that deploys a dependency the engine does not use or misses one it does, uses an adapter the manifest does not link, places a dependency where the engine's way cannot reach it (plan 0042 §4), names a host the inventory lacks, spreads a PostgreSQL cluster of Linux services over distributions (its replicas are physical copies), leaves a variable the engine reads unset, or names a secret `secrets.yaml` does not; it warns of a version outside the release's support matrix.
 
 In the Compose way every container resolves the dependencies by their names (`postgres`, `vault`, `keycloak`, `s3`) and the environment's domains through `extra_hosts`, so an environment's `engine.yaml` names them the same on any host.
 
