@@ -24,42 +24,32 @@
   become: true
 
 - name: Nothing restored there yet
-  ansible.builtin.command: docker compose -p {{ restore_project }} down -v
-  args:
-    chdir: "{{ restore_dir }}"
-  failed_when: false
+  ansible.builtin.shell: >-
+    docker ps -aq --filter label=com.docker.compose.project={{ restore_project }} | xargs -r docker rm -f;
+    docker volume rm -f {{ restore_project }}_pg
   changed_when: false
+  become: true
+
+- name: The restore's scripts
+  ansible.builtin.copy:
+    src: pick.py
+    dest: "{{ restore_dir }}/pick.py"
+    mode: "0644"
+  become: true
+
+- name: PostgreSQL's script
+  ansible.builtin.template:
+    src: postgres.sh.j2
+    dest: "{{ restore_dir }}/postgres.sh"
+    mode: "0755"
   become: true
 
 - name: PostgreSQL's base backup before the point, its WAL to the point
   ansible.builtin.command: >-
     docker run --rm --env-file /opt/reasonr/backup/s3.env
     {% for h in reasonr_extra_hosts | default([]) %}--add-host {{ h }} {% endfor %}
-    -v {{ restore_project }}_pg:/var/lib/postgresql -e TO={{ reasonr_restore.to | quote }}
-    reasonr-postgres:{{ reasonr_postgres.version }} sh -c '
-      set -e
-      d={{ restore_pgdata }}
-      mkdir -p "$d"
-      id=$(barman-cloud-backup-list --endpoint-url "$S3_ENDPOINT" --format json s3://backups/postgres postgres | python3 -c "
-    import json, os, sys
-    from datetime import datetime, timezone
-    to = os.environ[\"TO\"]
-    to = datetime.fromisoformat(to.replace(\"Z\", \"+00:00\")) if to else None
-    done = [b for b in json.load(sys.stdin)[\"backups_list\"] if b[\"status\"] == \"DONE\"]
-    done = [b for b in done if to is None or datetime.strptime(b[\"end_time\"], \"%a %b %d %H:%M:%S %Y\").replace(tzinfo=timezone.utc) <= to]
-    print(done[-1][\"backup_id\"] if done else \"\")")
-      [ -n "$id" ] || { echo "no base backup before the point"; exit 1; }
-      barman-cloud-restore --endpoint-url "$S3_ENDPOINT" s3://backups/postgres postgres "$id" "$d"
-      {
-        echo "restore_command = '"'"'barman-cloud-wal-restore --endpoint-url $S3_ENDPOINT s3://backups/postgres postgres %f %p'"'"'"
-        echo "recovery_target_action = '"'"'promote'"'"'"
-        [ -z "$TO" ] || echo "recovery_target_time = '"'"'$TO'"'"'"
-        echo "archive_mode = off"
-      } >> "$d/postgresql.auto.conf"
-      touch "$d/recovery.signal"
-      chown -R postgres:postgres /var/lib/postgresql
-      chmod 700 "$d"
-      echo "restored $id"'
+    -v {{ restore_project }}_pg:/var/lib/postgresql -v {{ restore_dir }}:/restore:ro -e TO={{ reasonr_restore.to | quote }}
+    reasonr-postgres:{{ reasonr_postgres.version }} sh /restore/postgres.sh
   register: restore_base
   become: true
 
@@ -128,6 +118,16 @@
   retries: 90
   delay: 2
 
+- name: The check (CHECK), against the restored engine at ENGINE
+  when: reasonr_restore.check | default('') != ''
+  ansible.builtin.command: "{{ reasonr_restore.check }}"
+  environment:
+    ENGINE: "http://{{ reasonr_address }}:{{ reasonr_restore.port }}"
+  delegate_to: localhost
+  become: false
+  register: restore_check
+  changed_when: false
+
 - name: The time to recover
   ansible.builtin.debug:
     msg: >-
@@ -135,6 +135,7 @@
       {{ 'to ' ~ reasonr_restore.to if reasonr_restore.to else 'to the latest point' }};
       replay: {{ replay.stderr_lines | select('search', 'forget') | list | last | default('') }};
       verify: {{ verify.results | map(attribute='stdout') | join('; ') }};
+      {{ 'check: ' ~ (restore_check.stdout_lines | default([]) | join(' ')) ~ ';' if reasonr_restore.check | default('') != '' else '' }}
       RTO={{ now(utc=true).timestamp() | int - restore_started | int }}s
 
 - name: The drill's Vault check and its end

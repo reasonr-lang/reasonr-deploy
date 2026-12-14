@@ -451,14 +451,15 @@ func Ansible(e *env.Environment, out string) ([]string, error) {
 // restore on the PostgreSQL's first host with the restore's plan (plan 0042
 // §8) — the project into beside the environment, the point to, the
 // journal's replay from since through journalEnv, the tenants verified;
-// drill deletes it after its checks.
-func AnsibleRestore(out, into, to, since, journalEnv string, tenants []string, drill bool) (string, error) {
+// drill deletes it after its checks; check runs on the controller against
+// the restored engine (ENGINE) first.
+func AnsibleRestore(out, into, to, since, journalEnv string, tenants []string, drill bool, check string) (string, error) {
 	plays := []map[string]any{{
 		"name":  "the environment restored beside it",
 		"hosts": "reasonr_postgres[0]",
 		"roles": []string{"reasonr.platform.restore"},
 		"vars": map[string]any{"reasonr_restore": map[string]any{
-			"into": into, "to": to, "since": since, "journal_env": journalEnv, "tenants": tenants, "drill": drill, "port": 18080,
+			"into": into, "to": to, "since": since, "journal_env": journalEnv, "tenants": tenants, "drill": drill, "port": 18080, "check": check,
 		}},
 	}}
 	data, err := yaml.Marshal(plays)

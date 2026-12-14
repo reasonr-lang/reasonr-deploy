@@ -324,7 +324,7 @@ func restoreCmd(name string, args []string, stdout, stderr io.Writer) int {
 			fmt.Fprintf(stderr, "reasonr-deploy: %v\n", err)
 			return 1
 		}
-		book, err := render.AnsibleRestore(out, *into, *to, p.Since.Format(time.RFC3339), p.JournalEnv, p.Tenants, name == "drill")
+		book, err := render.AnsibleRestore(out, *into, *to, p.Since.Format(time.RFC3339), p.JournalEnv, p.Tenants, name == "drill", os.Getenv("CHECK"))
 		if err != nil {
 			fmt.Fprintf(stderr, "reasonr-deploy: %v\n", err)
 			return 1
