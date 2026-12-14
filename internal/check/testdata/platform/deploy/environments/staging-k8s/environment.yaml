@@ -9,4 +9,5 @@ engine:
 dependencies:
   postgres: {placement: kubernetes, version: "19"}
   vault: {placement: kubernetes, version: "2.2"}
+  keycloak: {placement: kubernetes, version: "26.5"}
   s3: {placement: kubernetes, version: "1.0.7", server: rustfs}

@@ -50,7 +50,7 @@ var Servers = map[string][]string{
 
 // Rendered are the ways a renderer exists for: the others are described
 // and checked, not deployed yet (the stages of plan 0042).
-var Rendered = map[string]bool{env.Compose: true}
+var Rendered = map[string]bool{env.Compose: true, env.Kubernetes: true}
 
 // supports reports whether the engine's way takes a dependency's placement
 // (plan 0042 §4).

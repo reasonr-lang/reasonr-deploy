@@ -40,8 +40,10 @@ func TestKubernetes(t *testing.T) {
 	}
 	has("the root", read("argocd/root.yaml"), "repoURL: https://git.example.com/acme/gitops", "path: staging/apps", "targetRevision: HEAD")
 	has("CloudNativePG", read("apps/00-staging-k8s-cnpg.yaml"), "chart: cloudnative-pg", "sync-wave: \"-2\"")
-	has("Vault", read("apps/01-staging-k8s-vault.yaml"), "chart: vault", "VAULT_DEV_ROOT_TOKEN_ID", "secretKey: vault-token")
-	has("the environment's app", read("apps/02-staging-k8s-environment.yaml"), "path: staging/env", "namespace: reasonr-staging-k8s")
+	has("the Keycloak operator", read("apps/01-staging-k8s-keycloak-operator.yaml"), "keycloak-k8s-resources")
+	has("Vault", read("apps/02-staging-k8s-vault.yaml"), "chart: vault", "VAULT_DEV_ROOT_TOKEN_ID", "secretKey: vault-token")
+	has("Keycloak", read("env/30-keycloak.yaml"), "kind: Keycloak", "startOptimized: false")
+	has("the environment's app", read("apps/03-staging-k8s-environment.yaml"), "path: staging/env", "namespace: reasonr-staging-k8s")
 	has("PostgreSQL", read("env/10-postgres.yaml"), "kind: Cluster", "postgresql:19-standard-trixie", "name: postgres-reasonr", "cnpg.io/instanceRole: primary")
 	has("RustFS", read("env/20-s3.yaml"), "rustfs/rustfs:1.0.7", "key: s3-secret-key")
 	engine := read("env/40-engine.yaml")
@@ -106,5 +108,16 @@ func TestKubernetesPreview(t *testing.T) {
 	}
 	if e.Name != "staging-k8s" {
 		t.Errorf("the environment was renamed: %s", e.Name)
+	}
+	// The cluster's operators are the environment's: the preview installs
+	// none, and reaches the environment's Keycloak by its name.
+	apps, _ := filepath.Glob(filepath.Join(out, "apps", "*"))
+	for _, a := range apps {
+		if strings.Contains(a, "operator") || strings.Contains(a, "cnpg") {
+			t.Errorf("a preview installs an operator: %s", a)
+		}
+	}
+	if kc, err := os.ReadFile(filepath.Join(out, "env/30-keycloak.yaml")); err != nil || !strings.Contains(string(kc), "externalName: keycloak.reasonr-staging-k8s.svc.cluster.local") {
+		t.Errorf("the preview's Keycloak: %v\n%s", err, kc)
 	}
 }

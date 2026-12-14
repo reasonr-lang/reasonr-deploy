@@ -106,7 +106,9 @@ func Kubernetes(e *env.Environment, out string, g GitOps) ([]string, error) {
 	if d := e.Dependencies["postgres"]; d != nil && d.Placement == env.Kubernetes && g.Preview == "" {
 		apps = append(apps, app("cnpg", "cnpg-system", -2, map[string]any{"repoURL": "https://cloudnative-pg.github.io/charts", "chart": "cloudnative-pg", "targetRevision": cnpgChart}, "ServerSideApply=true"))
 	}
-	if d := e.Dependencies["keycloak"]; d != nil && d.Placement == env.Kubernetes {
+	// A preview shares the environment's Keycloak: the operator's roles
+	// are the cluster's.
+	if d := e.Dependencies["keycloak"]; d != nil && d.Placement == env.Kubernetes && g.Preview == "" {
 		apps = append(apps, app("keycloak-operator", ns, -1, map[string]any{"repoURL": "https://github.com/keycloak/keycloak-k8s-resources", "targetRevision": keycloakOpRev, "path": "kubernetes"}, "ServerSideApply=true"))
 	}
 	if d := e.Dependencies["vault"]; d != nil && d.Placement == env.Kubernetes {
@@ -115,7 +117,9 @@ func Kubernetes(e *env.Environment, out string, g GitOps) ([]string, error) {
 				"fullnameOverride": "vault",
 				// The root token is the environment's secret, out of the repository:
 				// the variable after the chart's own wins.
+				// No Kubernetes auth: no binding of the cluster's to share.
 				"server": map[string]any{"dev": map[string]any{"enabled": true}, "service": map[string]any{"port": Ports["vault"]},
+					"authDelegator":              map[string]any{"enabled": false},
 					"extraSecretEnvironmentVars": []any{map[string]any{"envName": "VAULT_DEV_ROOT_TOKEN_ID", "secretName": "reasonr-secrets", "secretKey": "vault-token"}}},
 				"injector": map[string]any{"enabled": false},
 			}}}))
@@ -175,7 +179,14 @@ func Kubernetes(e *env.Environment, out string, g GitOps) ([]string, error) {
 			return nil, err
 		}
 	}
-	if d := e.Dependencies["keycloak"]; d != nil && d.Placement == env.Kubernetes {
+	if d := e.Dependencies["keycloak"]; d != nil && d.Placement == env.Kubernetes && g.Preview != "" {
+		// The environment's Keycloak, by its name in this namespace.
+		svc := map[string]any{"apiVersion": "v1", "kind": "Service", "metadata": meta("keycloak", 0),
+			"spec": map[string]any{"type": "ExternalName", "externalName": "keycloak.reasonr-" + strings.TrimSuffix(e.Name, "-"+g.Preview) + ".svc.cluster.local"}}
+		if err := write("env/30-keycloak.yaml", svc); err != nil {
+			return nil, err
+		}
+	} else if d != nil && d.Placement == env.Kubernetes {
 		docs := []any{
 			map[string]any{"apiVersion": "k8s.keycloak.org/v2alpha1", "kind": "Keycloak", "metadata": meta("keycloak", 1),
 				// The stock image of the version: the operator takes an image

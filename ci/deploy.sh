@@ -28,11 +28,18 @@ if [ -n "${PREVIEW:-}" ]; then
   name=$ENVIRONMENT-$PREVIEW
 fi
 gitops=
+# publish commits the GitOps tree and pushes it; another deploy may push
+# first (an environment and a preview at once): rebased, pushed again.
 publish() {
   (cd "$gitops" && git add -A &&
     if ! git diff --cached --quiet; then
       git -c user.name="${GIT_USER_NAME:-reasonr-deploy}" -c user.email="${GIT_USER_EMAIL:-reasonr-deploy@users.noreply.github.com}" \
-        commit -qm "$1" && git push -q origin HEAD
+        commit -qm "$1"
+      for _ in 1 2 3 4 5; do
+        git push -q origin HEAD && exit 0
+        git pull -q --rebase origin "$(git rev-parse --abbrev-ref HEAD)"
+      done
+      exit 1
     fi)
 }
 if [ -n "${GITOPS_URL:-}" ]; then
