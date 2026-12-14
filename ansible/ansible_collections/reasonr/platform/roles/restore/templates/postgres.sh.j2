@@ -6,11 +6,11 @@
 set -eu
 d={{ restore_pgdata }}
 mkdir -p "$d"
-id=$(barman-cloud-backup-list --endpoint-url "$S3_ENDPOINT" --format json s3://backups/postgres postgres | python3 /restore/pick.py)
+id=$(barman-cloud-backup-list --endpoint-url "$S3_ENDPOINT" --format json s3://backups/postgres pg{{ reasonr_postgres.version }} | python3 /restore/pick.py)
 [ -n "$id" ] || { echo "no base backup before the point"; exit 1; }
-barman-cloud-restore --endpoint-url "$S3_ENDPOINT" s3://backups/postgres postgres "$id" "$d"
+barman-cloud-restore --endpoint-url "$S3_ENDPOINT" s3://backups/postgres pg{{ reasonr_postgres.version }} "$id" "$d"
 {
-  echo "restore_command = 'barman-cloud-wal-restore --endpoint-url $S3_ENDPOINT s3://backups/postgres postgres %f %p'"
+  echo "restore_command = 'barman-cloud-wal-restore --endpoint-url $S3_ENDPOINT s3://backups/postgres pg{{ reasonr_postgres.version }} %f %p'"
   echo "recovery_target_action = 'promote'"
   # PostgreSQL's own form of the point: 2026-12-14 10:00:00+00.
   [ -z "$TO" ] || echo "recovery_target_time = '$(echo "$TO" | sed 's/T/ /; s/Z$/+00/')'"

@@ -166,7 +166,7 @@ func Kubernetes(e *env.Environment, out string, g GitOps) ([]string, error) {
 				"postInitSQL": []any{"CREATE DATABASE audit OWNER reasonr", "CREATE DATABASE keycloak OWNER reasonr"}}},
 		}
 		if backedUp {
-			spec["backup"] = postgresBackup()
+			spec["backup"] = postgresBackup(d.Version)
 		}
 		if r := g.Restore; r != nil {
 			// Recovered from the other environment's base backup and WAL, to
@@ -176,9 +176,8 @@ func Kubernetes(e *env.Environment, out string, g GitOps) ([]string, error) {
 				recovery["recoveryTarget"] = map[string]any{"targetTime": r.To}
 			}
 			spec["bootstrap"] = map[string]any{"recovery": recovery}
-			origin := postgresBackup()["barmanObjectStore"].(map[string]any)
+			origin := postgresBackup(d.Version)["barmanObjectStore"].(map[string]any)
 			origin["endpointURL"] = fmt.Sprintf("http://s3.reasonr-%s.svc.cluster.local:%d", r.From, Ports["s3"])
-			origin["serverName"] = "postgres"
 			delete(origin, "wal")
 			delete(origin, "data")
 			spec["externalClusters"] = []any{map[string]any{"name": "origin", "barmanObjectStore": origin}}

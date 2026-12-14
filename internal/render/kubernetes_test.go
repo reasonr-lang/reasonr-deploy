@@ -146,7 +146,7 @@ func TestKubernetesRestore(t *testing.T) {
 		t.Fatal(err)
 	}
 	pg, _ := os.ReadFile(filepath.Join(out, "env/10-postgres.yaml"))
-	for _, want := range []string{"recovery:", "source: origin", "targetTime: \"2026-12-14T10:00:00Z\"", "http://s3.reasonr-staging-k8s.svc.cluster.local:9000", "serverName: postgres"} {
+	for _, want := range []string{"recovery:", "source: origin", "targetTime: \"2026-12-14T10:00:00Z\"", "http://s3.reasonr-staging-k8s.svc.cluster.local:9000", "serverName: pg19"} {
 		if !strings.Contains(string(pg), want) {
 			t.Errorf("no %q in the restored PostgreSQL:\n%s", want, pg)
 		}

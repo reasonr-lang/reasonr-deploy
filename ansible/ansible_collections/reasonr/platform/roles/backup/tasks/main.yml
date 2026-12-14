@@ -124,13 +124,13 @@
 - name: PostgreSQL's first base backup, so its point-in-time recovery starts now
   ansible.builtin.command: systemctl start reasonr-backup-postgres.service
   args:
-    creates: /opt/reasonr/backup/postgres.first
+    creates: /opt/reasonr/backup/postgres-pg{{ reasonr_postgres.version }}.first
   when: "'reasonr_postgres' in group_names and inventory_hostname == groups['reasonr_postgres'][0]"
   become: true
 
 - name: Its mark
   ansible.builtin.file:
-    path: /opt/reasonr/backup/postgres.first
+    path: /opt/reasonr/backup/postgres-pg{{ reasonr_postgres.version }}.first
     state: touch
     modification_time: preserve
     access_time: preserve

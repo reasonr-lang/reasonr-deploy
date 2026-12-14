@@ -10,7 +10,7 @@ services:
     # The WAL archived to the environment's S3 as it fills, or every 5
     # minutes (plan 0042 §8): any point of the last 30 days.
     command: ["postgres", "-c", "archive_mode=on", "-c", "archive_timeout=300",
-              "-c", "archive_command=barman-cloud-wal-archive --endpoint-url http://{{ reasonr_connections['s3'] }} --gzip s3://backups/postgres postgres %p"]
+              "-c", "archive_command=barman-cloud-wal-archive --endpoint-url http://{{ reasonr_connections['s3'] }} --gzip s3://backups/postgres pg{{ reasonr_postgres.version }} %p"]
 {% endif %}
     environment:
       POSTGRES_USER: reasonr

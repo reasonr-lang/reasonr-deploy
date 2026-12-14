@@ -268,13 +268,15 @@ func backups(e *env.Environment, meta func(string, int) map[string]any, engine f
 }
 
 // postgresBackup is the CloudNativePG cluster's backup: Barman Cloud to
-// the backups' bucket, compressed, kept 30 days.
-func postgresBackup() map[string]any {
+// the backups' bucket, compressed, kept 30 days, under pg<major>: a major
+// update starts its own chain, as in the other ways.
+func postgresBackup(major string) map[string]any {
 	cred := func(key string) map[string]any { return map[string]any{"name": "reasonr-secrets", "key": key} }
 	return map[string]any{
 		"retentionPolicy": "30d",
 		"barmanObjectStore": map[string]any{
 			"destinationPath": "s3://" + backupBucket + "/" + postgresPrefix,
+			"serverName":      "pg" + major,
 			"endpointURL":     fmt.Sprintf("http://s3:%d", Ports["s3"]),
 			"s3Credentials":   map[string]any{"accessKeyId": cred("s3-access-key"), "secretAccessKey": cred("s3-secret-key")},
 			"wal":             map[string]any{"compression": "gzip"},

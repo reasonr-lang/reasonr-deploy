@@ -4,5 +4,5 @@
 # CloudNativePG keeps), then the backups older than 30 days deleted.
 set -eu
 docker exec reasonr-postgres-postgres-1 sh -c '
-  barman-cloud-backup --endpoint-url "$S3_ENDPOINT" --gzip s3://backups/postgres postgres &&
-  barman-cloud-backup-delete --endpoint-url "$S3_ENDPOINT" --retention-policy "RECOVERY WINDOW OF 30 DAYS" s3://backups/postgres postgres'
+  barman-cloud-backup --endpoint-url "$S3_ENDPOINT" --gzip s3://backups/postgres pg{{ reasonr_postgres.version }} &&
+  barman-cloud-backup-delete --endpoint-url "$S3_ENDPOINT" --retention-policy "RECOVERY WINDOW OF 30 DAYS" s3://backups/postgres pg{{ reasonr_postgres.version }}'
