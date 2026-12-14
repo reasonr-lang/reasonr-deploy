@@ -47,14 +47,15 @@
     },
     {
       "customType": "regex",
-      "description": "The engine's manifests: the engine, its port, the plugins",
+      "description": "The engine's manifests: the engine, its port, the plugins (packages of the framework's repositories, each at its repository's tag)",
       "managerFilePatterns": [
         "/(^|/)(components|reasonrd)\\.yaml$/"
       ],
       "matchStrings": [
-        "(?<depName>github\\.com/tycheg/[a-z0-9/-]+) (?<currentValue>v\\d+\\.\\d+\\.\\d+)"
+        "github\\.com/(?<packageName>tycheg/[a-z0-9-]+)(?:/[a-z0-9/-]+)? (?<currentValue>v\\d+\\.\\d+\\.\\d+)"
       ],
-      "datasourceTemplate": "go"
+      "datasourceTemplate": "github-tags",
+      "depNameTemplate": "{{{packageName}}}"
     },
     {
       "customType": "regex",
