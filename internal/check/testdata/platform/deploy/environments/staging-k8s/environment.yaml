@@ -1,0 +1,12 @@
+deploy: kubernetes
+artifact: {image: "ghcr.io/acme/acme-app:1.0.0"}
+engine:
+  config: ../staging/engine.yaml
+  roles: {api: 2, "timers,dispatch": 1}
+  env:
+    REASONR_DSN: "postgres://acme:${secrets.postgres-password}@${connections.postgres}/acme"
+    VAULT_TOKEN: "${secrets.vault-token}"
+dependencies:
+  postgres: {placement: kubernetes, version: "19"}
+  vault: {placement: kubernetes, version: "2.2"}
+  s3: {placement: kubernetes, version: "1.0.7", server: rustfs}

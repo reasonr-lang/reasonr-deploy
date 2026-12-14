@@ -1,0 +1,418 @@
+package render
+
+import (
+	"fmt"
+	"os"
+	"path/filepath"
+	"sort"
+	"strconv"
+	"strings"
+
+	"gopkg.in/yaml.v3"
+
+	"github.com/tycheg/reasonr-deploy/internal/env"
+)
+
+// GitOps is where Argo CD reads the rendered environment: the repository,
+// its revision and the path of the rendered directory in it.
+type GitOps struct {
+	Repo, Revision, Path string
+}
+
+// The operators' versions (plan 0042 §6): the charts and manifests Argo
+// CD installs before the environment.
+const (
+	cnpgChart     = "0.30.0" // CloudNativePG 1.31
+	vaultChart    = "0.35.0" // Vault 2.2
+	keycloakOpRev = "26.5.7" // the Keycloak operator's manifests
+)
+
+// Kubernetes writes an environment deployed by Kubernetes with GitOps into
+// out (plan 0042, P4): argocd/root.yaml, the Application Argo CD starts
+// from; apps/, an Application per operator (CloudNativePG, the Keycloak
+// operator, Vault) and the environment's; env/, the environment: the
+// namespace, the dependencies as the operators' resources
+// (a PostgreSQL cluster, Keycloak with the realms made from the model,
+// Vault, RustFS), the engine's configuration, its migration before the
+// rollout and a Deployment per role. Every part keeps the name the
+// engine's configuration reaches it by (postgres:5432, vault:8200…), as
+// in the other ways. app/ builds the image the engine runs: the
+// artifact's image with the model. The secrets stay out of the
+// repository: KubernetesSecrets makes them from their references.
+func Kubernetes(e *env.Environment, out string, g GitOps) ([]string, error) {
+	if e.Deploy != env.Kubernetes {
+		return nil, fmt.Errorf("the environment deploys by %s, not by Kubernetes", e.Deploy)
+	}
+	secrets, err := Secrets(e)
+	if err != nil {
+		return nil, err
+	}
+	ns := "reasonr-" + e.Name
+	var files []string
+	write := func(name string, docs ...any) error {
+		var b strings.Builder
+		fmt.Fprintf(&b, "# Rendered by reasonr-deploy from deploy/environments/%s: do not edit.\n", e.Name)
+		for i, d := range docs {
+			if i > 0 {
+				b.WriteString("---\n")
+			}
+			data, err := yaml.Marshal(d)
+			if err != nil {
+				return err
+			}
+			b.Write(data)
+		}
+		file := filepath.Join(out, name)
+		if err := os.MkdirAll(filepath.Dir(file), 0o755); err != nil {
+			return err
+		}
+		files = append(files, file)
+		return os.WriteFile(file, []byte(b.String()), 0o644)
+	}
+	path := func(sub string) string { return strings.TrimSuffix(filepath.ToSlash(filepath.Join(g.Path, sub)), "/") }
+	revision := g.Revision
+	if revision == "" {
+		revision = "HEAD"
+	}
+	app := func(name, namespace string, wave int, source map[string]any, opts ...string) map[string]any {
+		sync := map[string]any{"automated": map[string]any{"prune": true, "selfHeal": true}, "syncOptions": append([]string{"CreateNamespace=true"}, opts...)}
+		return map[string]any{
+			"apiVersion": "argoproj.io/v1alpha1", "kind": "Application",
+			"metadata": map[string]any{"name": e.Name + "-" + name, "namespace": "argocd",
+				"annotations": map[string]any{"argocd.argoproj.io/sync-wave": strconv.Itoa(wave)}},
+			"spec": map[string]any{"project": "default", "source": source,
+				"destination": map[string]any{"server": "https://kubernetes.default.svc", "namespace": namespace}, "syncPolicy": sync},
+		}
+	}
+
+	// The root: Argo CD syncs apps/, the operators first.
+	if err := write("argocd/root.yaml", app("root", "argocd", 0, map[string]any{"repoURL": g.Repo, "targetRevision": revision, "path": path("apps")})); err != nil {
+		return nil, err
+	}
+	apps := []any{}
+	if d := e.Dependencies["postgres"]; d != nil && d.Placement == env.Kubernetes {
+		apps = append(apps, app("cnpg", "cnpg-system", -2, map[string]any{"repoURL": "https://cloudnative-pg.github.io/charts", "chart": "cloudnative-pg", "targetRevision": cnpgChart}, "ServerSideApply=true"))
+	}
+	if d := e.Dependencies["keycloak"]; d != nil && d.Placement == env.Kubernetes {
+		apps = append(apps, app("keycloak-operator", ns, -1, map[string]any{"repoURL": "https://github.com/keycloak/keycloak-k8s-resources", "targetRevision": keycloakOpRev, "path": "kubernetes"}, "ServerSideApply=true"))
+	}
+	if d := e.Dependencies["vault"]; d != nil && d.Placement == env.Kubernetes {
+		apps = append(apps, app("vault", ns, -1, map[string]any{"repoURL": "https://helm.releases.hashicorp.com", "chart": "vault", "targetRevision": vaultChart,
+			"helm": map[string]any{"valuesObject": map[string]any{
+				"fullnameOverride": "vault",
+				// The root token is the environment's secret, out of the repository:
+				// the variable after the chart's own wins.
+				"server": map[string]any{"dev": map[string]any{"enabled": true}, "service": map[string]any{"port": Ports["vault"]},
+					"extraSecretEnvironmentVars": []any{map[string]any{"envName": "VAULT_DEV_ROOT_TOKEN_ID", "secretName": "reasonr-secrets", "secretKey": "vault-token"}}},
+				"injector": map[string]any{"enabled": false},
+			}}}))
+	}
+	apps = append(apps, app("environment", ns, 0, map[string]any{"repoURL": g.Repo, "targetRevision": revision, "path": path("env")}, "SkipDryRunOnMissingResource=true"))
+	for i, a := range apps {
+		if err := write(fmt.Sprintf("apps/%02d-%s.yaml", i, a.(map[string]any)["metadata"].(map[string]any)["name"]), a); err != nil {
+			return nil, err
+		}
+	}
+
+	// The environment.
+	meta := func(name string, wave int) map[string]any {
+		return map[string]any{"name": name, "namespace": ns, "annotations": map[string]any{"argocd.argoproj.io/sync-wave": strconv.Itoa(wave)}}
+	}
+	alias := func(name string, port int, selector map[string]any) map[string]any {
+		return map[string]any{"apiVersion": "v1", "kind": "Service", "metadata": meta(name, 0),
+			"spec": map[string]any{"selector": selector, "ports": []any{map[string]any{"name": name, "port": port, "targetPort": port}}}}
+	}
+	if d := e.Dependencies["postgres"]; d != nil && d.Placement == env.Kubernetes {
+		docs := []any{
+			map[string]any{"apiVersion": "postgresql.cnpg.io/v1", "kind": "Cluster", "metadata": meta("postgres", 0),
+				"spec": map[string]any{
+					"instances": 1,
+					// CloudNativePG's image of the major version (from 19 only the
+					// suffixed tags: the standard image on Debian trixie).
+					"imageName": "ghcr.io/cloudnative-pg/postgresql:" + d.Version + "-standard-trixie",
+					"storage":   map[string]any{"size": "2Gi"},
+					"bootstrap": map[string]any{"initdb": map[string]any{"database": "reasonr", "owner": "reasonr",
+						"secret": map[string]any{"name": "postgres-reasonr"},
+						// The audit store and Keycloak's database, beside the engine's.
+						"postInitSQL": []any{"CREATE DATABASE audit OWNER reasonr", "CREATE DATABASE keycloak OWNER reasonr"}}},
+				}},
+			// The engine's configuration reaches it as postgres:5432, as in the other ways.
+			alias("postgres", Ports["postgres"], map[string]any{"cnpg.io/cluster": "postgres", "cnpg.io/instanceRole": "primary"}),
+		}
+		if err := write("env/10-postgres.yaml", docs...); err != nil {
+			return nil, err
+		}
+	}
+	if d := e.Dependencies["s3"]; d != nil && d.Placement == env.Kubernetes {
+		sts := map[string]any{"apiVersion": "apps/v1", "kind": "StatefulSet", "metadata": meta("s3", 0),
+			"spec": map[string]any{"serviceName": "s3", "replicas": 1, "selector": map[string]any{"matchLabels": map[string]any{"app": "s3"}},
+				"template": map[string]any{"metadata": map[string]any{"labels": map[string]any{"app": "s3"}},
+					"spec": map[string]any{"containers": []any{map[string]any{"name": "rustfs", "image": "rustfs/rustfs:" + d.Version,
+						"args": []any{"/data"},
+						"env": []any{
+							map[string]any{"name": "RUSTFS_ACCESS_KEY", "valueFrom": secretRef("s3-access-key")},
+							map[string]any{"name": "RUSTFS_SECRET_KEY", "valueFrom": secretRef("s3-secret-key")},
+							map[string]any{"name": "RUSTFS_ADDRESS", "value": fmt.Sprintf(":%d", Ports["s3"])},
+						},
+						"ports":        []any{map[string]any{"containerPort": Ports["s3"]}},
+						"volumeMounts": []any{map[string]any{"name": "data", "mountPath": "/data"}}}}}},
+				"volumeClaimTemplates": []any{map[string]any{"metadata": map[string]any{"name": "data"},
+					"spec": map[string]any{"accessModes": []any{"ReadWriteOnce"}, "resources": map[string]any{"requests": map[string]any{"storage": "2Gi"}}}}}}}
+		if err := write("env/20-s3.yaml", sts, alias("s3", Ports["s3"], map[string]any{"app": "s3"})); err != nil {
+			return nil, err
+		}
+	}
+	if d := e.Dependencies["keycloak"]; d != nil && d.Placement == env.Kubernetes {
+		docs := []any{
+			map[string]any{"apiVersion": "k8s.keycloak.org/v2alpha1", "kind": "Keycloak", "metadata": meta("keycloak", 1),
+				// The stock image of the version: the operator takes an image
+				// it is given for one built already, unless told it is not.
+				"spec": map[string]any{"instances": 1, "image": "quay.io/keycloak/keycloak:" + d.Version, "startOptimized": false,
+					"db": map[string]any{"vendor": "postgres", "host": "postgres", "database": "keycloak",
+						"usernameSecret": map[string]any{"name": "postgres-reasonr", "key": "username"},
+						"passwordSecret": map[string]any{"name": "postgres-reasonr", "key": "password"}},
+					"http":     map[string]any{"httpEnabled": true, "httpPort": Ports["keycloak"]},
+					"hostname": map[string]any{"hostname": e.Domains.SSO, "strict": false},
+					"proxy":    map[string]any{"headers": "xforwarded"}}},
+			alias("keycloak", Ports["keycloak"], map[string]any{"app": "keycloak", "app.kubernetes.io/instance": "keycloak"}),
+		}
+		for i, r := range d.Realms {
+			data, err := os.ReadFile(filepath.Join(e.Root, r))
+			if err != nil {
+				return nil, fmt.Errorf("the realm %s: %w (reasonr-auth realm makes it)", r, err)
+			}
+			var realm map[string]any
+			if err := yaml.Unmarshal(data, &realm); err != nil {
+				return nil, fmt.Errorf("the realm %s: %w", r, err)
+			}
+			docs = append(docs, map[string]any{"apiVersion": "k8s.keycloak.org/v2alpha1", "kind": "KeycloakRealmImport", "metadata": meta(fmt.Sprintf("realm-%d", i), 2),
+				"spec": map[string]any{"keycloakCRName": "keycloak", "realm": realm}})
+		}
+		if err := write("env/30-keycloak.yaml", docs...); err != nil {
+			return nil, err
+		}
+	}
+
+	// The engine.
+	config, err := os.ReadFile(e.ConfigFile())
+	if err != nil {
+		return nil, err
+	}
+	image := appImage(e.Artifact.Image)
+	var envs []any
+	for _, name := range sortedKeys(secrets) {
+		envs = append(envs, map[string]any{"name": secretVar(name), "valueFrom": secretRef(name)})
+	}
+	var names []string
+	for k := range e.Engine.Env {
+		names = append(names, k)
+	}
+	sort.Strings(names)
+	for _, k := range names {
+		v := refRe.ReplaceAllStringFunc(e.Engine.Env[k], func(m string) string {
+			p := refRe.FindStringSubmatch(m)
+			if p[1] == "secrets" {
+				return "$(" + secretVar(p[2]) + ")"
+			}
+			return Connection(e, p[2])
+		})
+		envs = append(envs, map[string]any{"name": k, "value": v})
+	}
+	container := func(args ...string) map[string]any {
+		return map[string]any{"name": "engine", "image": image, "imagePullPolicy": "IfNotPresent",
+			"args": append(args, "--config", "/etc/reasonr/engine.yaml", "--model", "/model"), "env": envs,
+			"volumeMounts": []any{map[string]any{"name": "config", "mountPath": "/etc/reasonr"}}}
+	}
+	volumes := []any{map[string]any{"name": "config", "configMap": map[string]any{"name": "engine"}}}
+	docs := []any{
+		map[string]any{"apiVersion": "v1", "kind": "ConfigMap", "metadata": meta("engine", 1), "data": map[string]any{"engine.yaml": string(config)}},
+		// The migration first (plan 0042 §5): a hook before the rollout.
+		map[string]any{"apiVersion": "batch/v1", "kind": "Job", "metadata": map[string]any{"name": "engine-migrate", "namespace": ns,
+			"annotations": map[string]any{"argocd.argoproj.io/hook": "Sync", "argocd.argoproj.io/sync-wave": "3", "argocd.argoproj.io/hook-delete-policy": "BeforeHookCreation"}},
+			"spec": map[string]any{"backoffLimit": 20, "template": map[string]any{"spec": map[string]any{"restartPolicy": "OnFailure",
+				"containers": []any{container("migrate")}, "volumes": volumes}}}},
+	}
+	roles := make([]string, 0, len(e.Engine.Roles))
+	for r := range e.Engine.Roles {
+		roles = append(roles, r)
+	}
+	sort.Strings(roles)
+	for _, r := range roles {
+		name := "engine-" + strings.ReplaceAll(r, ",", "-")
+		labels := map[string]any{"app": "engine", "role": strings.ReplaceAll(r, ",", "-")}
+		c := container("serve", "--roles", r)
+		c["ports"] = []any{map[string]any{"containerPort": Ports["engine"]}}
+		probe := map[string]any{"httpGet": map[string]any{"path": "/readyz", "port": Ports["engine"]}, "periodSeconds": 5, "failureThreshold": 60}
+		c["readinessProbe"] = probe
+		c["livenessProbe"] = map[string]any{"httpGet": map[string]any{"path": "/healthz", "port": Ports["engine"]}, "periodSeconds": 10, "initialDelaySeconds": 60}
+		docs = append(docs, map[string]any{"apiVersion": "apps/v1", "kind": "Deployment", "metadata": meta(name, 4),
+			"spec": map[string]any{"replicas": e.Engine.Roles[r], "selector": map[string]any{"matchLabels": labels},
+				// Rolling: one at a time, the new one ready first.
+				"strategy": map[string]any{"type": "RollingUpdate", "rollingUpdate": map[string]any{"maxUnavailable": 0, "maxSurge": 1}},
+				"template": map[string]any{"metadata": map[string]any{"labels": labels},
+					"spec": map[string]any{"containers": []any{c}, "volumes": volumes}}}})
+	}
+	// The engine's Service in the first wave: Keycloak's realm reaches the
+	// engine's phone provider by it, and its name resolves before the
+	// engine runs.
+	docs = append(docs, map[string]any{"apiVersion": "v1", "kind": "Service", "metadata": meta("engine", 0),
+		"spec": map[string]any{"selector": map[string]any{"app": "engine", "role": "api"}, "ports": []any{map[string]any{"name": "http", "port": Ports["engine"], "targetPort": Ports["engine"]}}}})
+	if err := write("env/40-engine.yaml", docs...); err != nil {
+		return nil, err
+	}
+
+	// The image the engine runs: the artifact's with the model and its
+	// modules, until the engine starts from a built program (roadmap item
+	// 33.1); reasonr-deploy image builds it.
+	if e.Artifact.Model != "" {
+		df, err := appDockerfile(e)
+		if err != nil {
+			return nil, err
+		}
+		file := filepath.Join(out, "app", "Dockerfile")
+		if err := os.MkdirAll(filepath.Dir(file), 0o755); err != nil {
+			return nil, err
+		}
+		files = append(files, file)
+		if err := os.WriteFile(file, []byte(df), 0o644); err != nil {
+			return nil, err
+		}
+	}
+	return files, nil
+}
+
+// appImage is the image with the model: fareline-engine:0.7.6 →
+// fareline-engine-app:0.7.6.
+func appImage(image string) string {
+	name, tag, ok := strings.Cut(image, ":")
+	if !ok {
+		return image + "-app"
+	}
+	return name + "-app:" + tag
+}
+
+// AppImage is the image the Kubernetes way runs.
+func AppImage(e *env.Environment) string { return appImage(e.Artifact.Image) }
+
+func secretVar(name string) string {
+	return "SECRET_" + strings.ToUpper(strings.NewReplacer("-", "_", ".", "_").Replace(name))
+}
+
+func secretRef(name string) map[string]any {
+	return map[string]any{"secretKeyRef": map[string]any{"name": "reasonr-secrets", "key": name}}
+}
+
+// appDockerfile is the engine image's build: the artifact's image, the
+// model in /model, module i of reasonr.yaml in /modules/i (REASONR_MODULES).
+func appDockerfile(e *env.Environment) (string, error) {
+	mods, err := Modules(filepath.Join(e.Root, e.Artifact.Model))
+	if err != nil {
+		return "", err
+	}
+	var b strings.Builder
+	fmt.Fprintf(&b, "# The engine's image of %s: %s with the model and its modules (reasonr-deploy image).\nFROM %s\nCOPY model /model\n", e.Name, e.Artifact.Image, e.Artifact.Image)
+	var list []string
+	for i, m := range mods {
+		fmt.Fprintf(&b, "COPY modules/%d /modules/%d\n", i, i)
+		list = append(list, fmt.Sprintf("%s=/modules/%d", m.Path, i))
+	}
+	if len(list) > 0 {
+		fmt.Fprintf(&b, "ENV REASONR_MODULES=%s\n", strings.Join(list, ";"))
+	}
+	return b.String(), nil
+}
+
+// AppContext puts the engine image's build into dir: its Dockerfile, the
+// model (with its reasonr.yaml) and its modules.
+func AppContext(e *env.Environment, dir string) error {
+	df, err := appDockerfile(e)
+	if err != nil {
+		return err
+	}
+	model := filepath.Join(e.Root, e.Artifact.Model)
+	mods, err := Modules(model)
+	if err != nil {
+		return err
+	}
+	if err := os.RemoveAll(dir); err != nil {
+		return err
+	}
+	if err := copyDir(model, filepath.Join(dir, "model")); err != nil {
+		return err
+	}
+	if y, err := os.ReadFile(filepath.Join(filepath.Dir(model), "reasonr.yaml")); err == nil {
+		if err := os.WriteFile(filepath.Join(dir, "model", "reasonr.yaml"), y, 0o644); err != nil {
+			return err
+		}
+	}
+	for i, m := range mods {
+		if err := copyDir(m.Dir, filepath.Join(dir, "modules", strconv.Itoa(i))); err != nil {
+			return err
+		}
+	}
+	return os.WriteFile(filepath.Join(dir, "Dockerfile"), []byte(df), 0o644)
+}
+
+func copyDir(src, dst string) error {
+	return filepath.WalkDir(src, func(p string, d os.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		rel, _ := filepath.Rel(src, p)
+		if d.IsDir() {
+			if d.Name() == ".git" || d.Name() == "node_modules" {
+				return filepath.SkipDir
+			}
+			return os.MkdirAll(filepath.Join(dst, rel), 0o755)
+		}
+		data, err := os.ReadFile(p)
+		if err != nil {
+			return err
+		}
+		return os.WriteFile(filepath.Join(dst, rel), data, 0o644)
+	})
+}
+
+// KubernetesSecrets is the environment's secrets as Kubernetes Secrets,
+// the values read from their references, never kept in the GitOps
+// repository: reasonr-secrets, a key a secret, and postgres-reasonr, the
+// PostgreSQL user's (basic-auth, CloudNativePG's). reasonr-deploy secrets
+// --kubernetes prints them for kubectl apply.
+func KubernetesSecrets(e *env.Environment) ([]byte, error) {
+	if e.Deploy != env.Kubernetes {
+		return nil, fmt.Errorf("the environment deploys by %s, not by Kubernetes", e.Deploy)
+	}
+	secrets, err := Secrets(e)
+	if err != nil {
+		return nil, err
+	}
+	ns := "reasonr-" + e.Name
+	data := map[string]any{}
+	for _, name := range sortedKeys(secrets) {
+		v, err := secrets[name].value()
+		if err != nil {
+			return nil, fmt.Errorf("secret %s: %v", name, err)
+		}
+		data[name] = v
+	}
+	docs := []any{
+		map[string]any{"apiVersion": "v1", "kind": "Namespace", "metadata": map[string]any{"name": ns}},
+		map[string]any{"apiVersion": "v1", "kind": "Secret", "type": "Opaque", "metadata": map[string]any{"name": "reasonr-secrets", "namespace": ns}, "stringData": data},
+	}
+	if p, ok := data["postgres-password"]; ok {
+		docs = append(docs, map[string]any{"apiVersion": "v1", "kind": "Secret", "type": "kubernetes.io/basic-auth",
+			"metadata": map[string]any{"name": "postgres-reasonr", "namespace": ns}, "stringData": map[string]any{"username": "reasonr", "password": p}})
+	}
+	var b strings.Builder
+	for i, d := range docs {
+		if i > 0 {
+			b.WriteString("---\n")
+		}
+		out, err := yaml.Marshal(d)
+		if err != nil {
+			return nil, err
+		}
+		b.Write(out)
+	}
+	return []byte(b.String()), nil
+}
