@@ -1,4 +1,125 @@
 ---
-- name: The engine as Linux services
-  ansible.builtin.fail:
-    msg: "mode systemd comes with stage P5 of plan 0042"
+# The engine as Linux services (plan 0042 §3.3): the release's archive —
+# the image's filesystem, the engine and its interface's build — unpacked
+# once by its checksum; each role a unit running in it (RootDirectory), the
+# configuration, the model and its modules bound in as in the container.
+- name: The engine's directory
+  ansible.builtin.file:
+    path: /opt/reasonr/engine
+    state: directory
+    mode: "0750"
+  become: true
+
+- name: The release's archive
+  ansible.builtin.copy:
+    src: "{{ reasonr_artifact.archive }}"
+    dest: /opt/reasonr/engine/release.tar.gz
+    checksum: "{{ reasonr_artifact.sha256 | default(omit, true) }}"
+    mode: "0640"
+  become: true
+
+- name: Its checksum
+  ansible.builtin.stat:
+    path: /opt/reasonr/engine/release.tar.gz
+    checksum_algorithm: sha256
+  register: release_archive
+  become: true
+
+- name: The release the archive is, by its checksum
+  ansible.builtin.set_fact:
+    release_root: "/opt/reasonr/engine/root-{{ release_archive.stat.checksum[:12] }}"
+
+- name: Its directory
+  ansible.builtin.file:
+    path: "{{ release_root }}"
+    state: directory
+    mode: "0755"
+  become: true
+
+- name: Unpacked
+  ansible.builtin.unarchive:
+    src: /opt/reasonr/engine/release.tar.gz
+    dest: "{{ release_root }}"
+    remote_src: true
+    creates: "{{ release_root }}{{ reasonr_artifact.entrypoint }}"
+  become: true
+
+- name: The current release
+  ansible.builtin.file:
+    src: "{{ release_root }}"
+    dest: /opt/reasonr/engine/root
+    state: link
+    force: true
+  become: true
+  notify: Restart the engine
+
+- name: The configuration, the model, its modules
+  ansible.builtin.include_tasks: files.yml
+
+- name: The engine's environment, the host's alone
+  ansible.builtin.copy:
+    dest: /opt/reasonr/engine/env
+    content: |
+      {% for k, v in (reasonr_engine.env | default({})).items() %}
+      {{ k }}={{ v }}
+      {% endfor %}
+      {% set modules = [] %}{% for m in reasonr_modules | default([]) %}{% set _ = modules.append(m.path + '=/modules/' + loop.index0 | string) %}{% endfor %}
+      REASONR_MODULES={{ modules | join(';') }}
+    mode: "0600"
+  become: true
+  notify: Restart the engine
+
+- name: The units, a role each
+  ansible.builtin.copy:
+    dest: "/etc/systemd/system/reasonr-engine-{{ item.key | replace(',', '-') }}.service"
+    content: |
+      # {{ ansible_managed }}
+      [Unit]
+      Description=ReasonR's engine: {{ item.key }}
+      After=network-online.target
+      Wants=network-online.target
+
+      [Service]
+      DynamicUser=true
+      RootDirectory=/opt/reasonr/engine/root
+      BindReadOnlyPaths=/opt/reasonr/engine/engine.yaml:/etc/reasonr/engine.yaml /opt/reasonr/engine/model:/model /opt/reasonr/engine/modules:/modules /etc/hosts /etc/resolv.conf
+      EnvironmentFile=/opt/reasonr/engine/env
+      ExecStart={{ reasonr_artifact.entrypoint }} serve --model /model --config /etc/reasonr/engine.yaml{{ '' if item.key == 'all' else ' --roles ' ~ item.key }}
+      Restart=on-failure
+
+      [Install]
+      WantedBy=multi-user.target
+    mode: "0644"
+  loop: "{{ reasonr_engine.roles | dict2items }}"
+  become: true
+  notify: Restart the engine
+
+- name: The migration first, once, before any process starts (plan 0042 §3.3)
+  ansible.builtin.command: >-
+    systemd-run --wait --pipe --collect -p DynamicUser=true -p RootDirectory=/opt/reasonr/engine/root
+    -p "BindReadOnlyPaths=/opt/reasonr/engine/engine.yaml:/etc/reasonr/engine.yaml /opt/reasonr/engine/model:/model /opt/reasonr/engine/modules:/modules /etc/hosts /etc/resolv.conf"
+    -p EnvironmentFile=/opt/reasonr/engine/env
+    {{ reasonr_artifact.entrypoint }} migrate --model /model --config /etc/reasonr/engine.yaml
+  run_once: true
+  become: true
+
+- name: Running
+  ansible.builtin.systemd_service:
+    name: "reasonr-engine-{{ item.key | replace(',', '-') }}"
+    enabled: true
+    state: started
+    daemon_reload: true
+  loop: "{{ reasonr_engine.roles | dict2items }}"
+  become: true
+
+- name: Flush the restarts
+  ansible.builtin.meta: flush_handlers
+
+- name: Ready (/readyz names what is missing)
+  ansible.builtin.uri:
+    url: "http://{{ reasonr_address }}:8080/readyz"
+    return_content: true
+  register: ready
+  until: ready.status == 200
+  retries: 90
+  delay: 2

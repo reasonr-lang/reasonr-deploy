@@ -1,0 +1,14 @@
+---
+# The parts' names on every host of Linux services (plan 0042 §3.2): what
+# the Compose way gives each container by extra_hosts, here in /etc/hosts —
+# postgres, vault, s3, keycloak, engine, a part on several hosts also by
+# <part>-<i>, and the environment's domains.
+- name: The parts' names
+  ansible.builtin.blockinfile:
+    path: /etc/hosts
+    marker: "# {mark} reasonr: the parts of {{ reasonr_environment }}"
+    block: |
+      {% for h in reasonr_extra_hosts | default([]) %}
+      {{ h.split(':')[1] }} {{ h.split(':')[0] }}
+      {% endfor %}
+  become: true

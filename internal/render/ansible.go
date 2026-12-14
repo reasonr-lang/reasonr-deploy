@@ -9,11 +9,13 @@ import (
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
+	"crypto/sha256"
 	"crypto/x509"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/pem"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -195,6 +197,15 @@ func Connection(e *env.Environment, part string) string {
 	if part != "engine" && e.Dependencies[part] == nil {
 		return ""
 	}
+	// PostgreSQL by Patroni on several hosts: every member, the client
+	// finds the primary (target_session_attrs=read-write in the DSN).
+	if d := e.Dependencies[part]; d != nil && part == "postgres" && d.Placement == env.Systemd && len(d.Hosts) > 1 {
+		members := make([]string, len(d.Hosts))
+		for i := range d.Hosts {
+			members[i] = fmt.Sprintf("%s-%d:%d", part, i+1, Ports[part])
+		}
+		return strings.Join(members, ",")
+	}
 	return fmt.Sprintf("%s:%d", part, Ports[part])
 }
 
@@ -216,6 +227,12 @@ func ExtraHosts(e *env.Environment) []string {
 		if d.Placement == env.Compose || d.Placement == env.Systemd {
 			if a := addr(d.Hosts); a != "" {
 				out = append(out, name+":"+a)
+			}
+			// A part on several hosts: each by <part>-<i> too.
+			if len(d.Hosts) > 1 {
+				for i, h := range d.Hosts {
+					out = append(out, fmt.Sprintf("%s-%d:%s", name, i+1, e.Inventory.Hosts[h].Address))
+				}
 			}
 		}
 	}
@@ -272,6 +289,11 @@ func Ansible(e *env.Environment, out string) ([]string, error) {
 	for _, h := range hostNames {
 		host := e.Inventory.Hosts[h]
 		v := map[string]any{"ansible_host": host.Address, "reasonr_address": host.Address}
+		if e.Deploy == env.Systemd {
+			// The address the parts listen at (autobase's too): the
+			// inventory's, not the first private one a host has.
+			v["bind_address"] = host.Address
+		}
 		if host.User != "" {
 			v["ansible_user"] = host.User
 		}
@@ -298,6 +320,23 @@ func Ansible(e *env.Environment, out string) ([]string, error) {
 		}
 		children["reasonr_"+g] = map[string]any{"hosts": members}
 	}
+	// PostgreSQL as Linux services is a Patroni cluster by autobase
+	// (vitabaks.autobase): its groups, the first host the master.
+	pgPatroni := false
+	if d := e.Dependencies["postgres"]; d != nil && d.Placement == env.Systemd && len(d.Hosts) > 0 {
+		pgPatroni = true
+		set := func(hs []string) map[string]any {
+			m := map[string]any{}
+			for _, h := range hs {
+				m[h] = nil
+			}
+			return map[string]any{"hosts": m}
+		}
+		children["etcd_cluster"] = set(d.Hosts)
+		children["master"] = set(d.Hosts[:1])
+		children["replica"] = set(d.Hosts[1:])
+		children["postgres_cluster"] = map[string]any{"children": map[string]any{"master": nil, "replica": nil}}
+	}
 	all["all"] = map[string]any{"hosts": hostVars, "children": children}
 	files := []string{}
 	write := func(name string, v any, head string) error {
@@ -317,7 +356,7 @@ func Ansible(e *env.Environment, out string) ([]string, error) {
 	// The variables: each part's mode and version, the connections.
 	vars := map[string]any{
 		"reasonr_environment": e.Name,
-		"reasonr_artifact":    map[string]any{"image": e.Artifact.Image, "archive": e.Artifact.Archive, "sha256": e.Artifact.SHA256},
+		"reasonr_artifact":    map[string]any{"image": e.Artifact.Image, "archive": archivePath(e), "sha256": archiveSum(e), "entrypoint": cmpOr(e.Artifact.Entrypoint, "/reasonrd")},
 		"reasonr_domains":     map[string]any{"app": e.Domains.App, "sso": e.Domains.SSO},
 		"reasonr_tenants":     e.Tenants,
 	}
@@ -400,6 +439,26 @@ func Ansible(e *env.Environment, out string) ([]string, error) {
 		sv[n] = l
 	}
 	vars["reasonr_secrets"] = sv
+	if pgPatroni {
+		d := e.Dependencies["postgres"]
+		v, _ := strconv.Atoi(d.Version)
+		vars["postgresql_version"] = v
+		vars["patroni_cluster_name"] = "reasonr-" + e.Name
+		vars["postgresql_users"] = []any{map[string]any{"name": "reasonr", "password": "{{ reasonr_secrets['postgres-password'] }}", "flags": "LOGIN"}}
+		var dbs []any
+		for _, db := range []string{"reasonr", "audit", "keycloak"} {
+			dbs = append(dbs, map[string]any{"db": db, "owner": "reasonr", "encoding": "UTF8", "lc_collate": "C.UTF-8", "lc_ctype": "C.UTF-8"})
+		}
+		vars["postgresql_databases"] = dbs
+		vars["with_haproxy_load_balancing"] = false
+		vars["pgbouncer_install"] = false
+		vars["tls_cert_generate"] = false
+		if _, ok := groups["s3"]; ok {
+			// The WAL archived by Barman Cloud, as in the other ways (the
+			// role postgres installs it).
+			vars["postgresql_archive_command"] = fmt.Sprintf("/opt/reasonr/barman/bin/barman-cloud-wal-archive --endpoint-url http://%s --gzip s3://backups/postgres pg%s %%p", Connection(e, "s3"), d.Version)
+		}
+	}
 	if err := write(filepath.Join("group_vars", "all.yml"), vars, head); err != nil {
 		return nil, err
 	}
@@ -409,6 +468,16 @@ func Ansible(e *env.Environment, out string) ([]string, error) {
 	// The S3 first: PostgreSQL archives its WAL there from its start.
 	order := []string{"s3", "postgres", "mongodb", "kafka", "vault", "keycloak"}
 	var plays []map[string]any
+	if e.Deploy == env.Systemd {
+		plays = append(plays, map[string]any{
+			"name":  "the parts' names",
+			"hosts": "all",
+			"roles": []string{"reasonr.platform.hosts"},
+		})
+	}
+	if pgPatroni {
+		plays = append(plays, map[string]any{"import_playbook": "vitabaks.autobase.deploy_pgcluster"})
+	}
 	if e.Deploy == env.Compose {
 		plays = append(plays, map[string]any{
 			"name":  "Docker",
@@ -468,4 +537,30 @@ func AnsibleRestore(out, into, to, since, journalEnv string, tenants []string, d
 	}
 	file := filepath.Join(out, "restore.yml")
 	return file, os.WriteFile(file, append([]byte("# Rendered by reasonr-deploy restore: do not edit.\n"), data...), 0o644)
+}
+
+// archivePath is the artifact's archive on the controller, "" — none.
+func archivePath(e *env.Environment) string {
+	if e.Artifact.Archive == "" {
+		return ""
+	}
+	return e.Path(e.Artifact.Archive)
+}
+
+// archiveSum is the archive's SHA-256: the description's, or of the file
+// the platform built.
+func archiveSum(e *env.Environment) string {
+	if e.Artifact.SHA256 != "" || e.Artifact.Archive == "" || strings.Contains(e.Artifact.Archive, "://") {
+		return e.Artifact.SHA256
+	}
+	f, err := os.Open(e.Path(e.Artifact.Archive))
+	if err != nil {
+		return ""
+	}
+	defer f.Close()
+	h := sha256.New()
+	if _, err := io.Copy(h, f); err != nil {
+		return ""
+	}
+	return hex.EncodeToString(h.Sum(nil))
 }

@@ -20,6 +20,9 @@ cleanup() {
 }
 trap cleanup EXIT
 pids=
+# Tests at once on each engine (COMPAT_PARALLEL): both engines share one
+# PostgreSQL, and a moved clock fires a tenant's timers at once.
+par=${COMPAT_PARALLEL:-4}
 say() { echo "compat: $*"; }
 
 git worktree add -q --detach "$work/old" "$OLD"
@@ -64,8 +67,15 @@ export COMPAT_DSN=$dsn
 COMPAT_KEY=$(head -c 32 /dev/urandom | base64)
 export COMPAT_KEY
 
-"$newbin/reasonrd" migrate --config "$work/engine.yaml" --model src >/dev/null
-say "the database migrated by the new release"
+# COMPAT_MIGRATE=old: the old release migrates instead (the checks' own
+# baseline: what fails then is not the new schema's doing).
+if [ "${COMPAT_MIGRATE:-new}" = old ]; then
+  "$oldbin/reasonrd" migrate --config "$work/engine.yaml" --model "$work/old/src" >/dev/null
+  say "the database migrated by the old release (the baseline)"
+else
+  "$newbin/reasonrd" migrate --config "$work/engine.yaml" --model src >/dev/null
+  say "the database migrated by the new release"
+fi
 
 serve() { # bin model port
   "$1/reasonrd" serve --test --config "$work/engine.yaml" --model "$2" --listen "127.0.0.1:$3" >"$work/serve-$3.log" 2>&1 &
@@ -73,12 +83,12 @@ serve() { # bin model port
   until curl -fsS "http://127.0.0.1:$3/readyz" >/dev/null 2>&1; do sleep 1; done
 }
 serve "$oldbin" "$work/old/src" 18901
-"$oldbin/reasonrd" test --driver api --url http://127.0.0.1:18901 "$work/old/src"
+"$oldbin/reasonrd" test --driver api --url http://127.0.0.1:18901 --parallel "$par" ${COMPAT_RUN:+--run "$COMPAT_RUN"} "$work/old/src"
 say "1. the old release's tests pass on the new release's schema"
 
 serve "$newbin" src 18902
-"$oldbin/reasonrd" test --driver api --url http://127.0.0.1:18901 "$work/old/src" >"$work/old.out" 2>&1 & o=$!
-"$newbin/reasonrd" test --driver api --url http://127.0.0.1:18902 src >"$work/new.out" 2>&1 & n=$!
+"$oldbin/reasonrd" test --driver api --url http://127.0.0.1:18901 --parallel "$par" "$work/old/src" >"$work/old.out" 2>&1 & o=$!
+"$newbin/reasonrd" test --driver api --url http://127.0.0.1:18902 --parallel "$par" src >"$work/new.out" 2>&1 & n=$!
 ok=0
 wait $o || { ok=1; tail -20 "$work/old.out"; }
 wait $n || { ok=1; tail -20 "$work/new.out"; }

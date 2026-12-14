@@ -3,6 +3,15 @@
 # PostgreSQL's base backup to the bucket (Barman Cloud, the format
 # CloudNativePG keeps), then the backups older than 30 days deleted.
 set -eu
+{% if backup_systemd %}
+# Patroni's leader backs up; a replica's timer does nothing.
+[ "$(sudo -u postgres psql -tAc 'select pg_is_in_recovery()')" = f ] || exit 0
+. /opt/reasonr/backup/s3.env
+cd /tmp
+sudo -u postgres /opt/reasonr/barman/bin/barman-cloud-backup --endpoint-url "$S3_ENDPOINT" --gzip s3://backups/postgres pg{{ reasonr_postgres.version }}
+sudo -u postgres /opt/reasonr/barman/bin/barman-cloud-backup-delete --endpoint-url "$S3_ENDPOINT" --retention-policy "RECOVERY WINDOW OF 30 DAYS" s3://backups/postgres pg{{ reasonr_postgres.version }}
+{% else %}
 docker exec reasonr-postgres-postgres-1 sh -c '
   barman-cloud-backup --endpoint-url "$S3_ENDPOINT" --gzip s3://backups/postgres pg{{ reasonr_postgres.version }} &&
   barman-cloud-backup-delete --endpoint-url "$S3_ENDPOINT" --retention-policy "RECOVERY WINDOW OF 30 DAYS" s3://backups/postgres pg{{ reasonr_postgres.version }}'
+{% endif %}

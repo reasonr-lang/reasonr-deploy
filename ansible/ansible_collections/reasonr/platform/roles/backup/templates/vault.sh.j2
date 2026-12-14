@@ -4,7 +4,10 @@
 set -eu
 f=/opt/reasonr/backup/out/vault-$(date -u +%Y-%m-%dT%H%M%SZ).snap
 curl -fsS -H "X-Vault-Token: $(cat /opt/reasonr/vault/snapshot-token)" http://127.0.0.1:8200/v1/sys/storage/raft/snapshot -o "$f"
-docker run --rm --env-file /opt/reasonr/backup/s3.env -v /opt/reasonr/backup/out:/out \
-  {% for h in reasonr_extra_hosts | default([]) %}--add-host {{ h }} {% endfor %} \
-  reasonr-postgres:{{ reasonr_postgres.version }} python3 /backup/upload.py vault "/out/$(basename "$f")"
+set -a; . /opt/reasonr/backup/s3.env; set +a
+{% if backup_systemd %}
+{{ backup_python }} {{ backup_scripts }}/upload.py vault "$f"
+{% else %}
+{{ backup_python }} {{ backup_scripts }}/upload.py vault "/out/$(basename "$f")"
+{% endif %}
 rm -f "$f"

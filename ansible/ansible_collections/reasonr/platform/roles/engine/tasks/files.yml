@@ -1,0 +1,44 @@
+---
+# The engine's configuration, the model and its modules on the host, the
+# same for a container and for Linux services.
+- name: The engine's configuration (checked against the model in CI)
+  ansible.builtin.copy:
+    dest: /opt/reasonr/engine/engine.yaml
+    content: "{{ reasonr_engine.config }}"
+    mode: "0644"
+  become: true
+  notify: Restart the engine
+
+- name: The model's sources, which the engine compiles at start
+  ansible.posix.synchronize:
+    src: "{{ reasonr_engine.model }}/"
+    dest: /opt/reasonr/engine/model/
+    delete: true
+    perms: false
+    rsync_opts: ["--exclude=.git"]
+  become: true
+  when: reasonr_engine.model | default('') | length > 0
+  notify: Restart the engine
+
+- name: The modules' directories
+  ansible.builtin.file:
+    path: "/opt/reasonr/engine/modules/{{ index }}"
+    state: directory
+    mode: "0755"
+  loop: "{{ reasonr_modules | default([]) }}"
+  loop_control: {index_var: index}
+  become: true
+
+- name: The model's modules (reasonr.yaml's requires), module i in modules/i
+  ansible.posix.synchronize:
+    src: "{{ item.dir }}/"
+    dest: "/opt/reasonr/engine/modules/{{ index }}/"
+    delete: true
+    # The module cache is read-only: its modes are not copied, so the copy
+    # stays readable and a second run changes nothing.
+    perms: false
+    rsync_opts: ["--exclude=.*"]
+  loop: "{{ reasonr_modules | default([]) }}"
+  loop_control: {index_var: index}
+  become: true
+  notify: Restart the engine

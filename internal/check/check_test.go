@@ -108,7 +108,7 @@ func TestProblems(t *testing.T) {
 			"error: engine.env.VAULT_TOKEN: ${secrets.vault-token}: not in secrets.yaml"},
 		{"systemd without the archive",
 			map[string]string{"environment.yaml": "deploy: compose => deploy: systemd"},
-			"error: artifact: systemd takes the archive and its hash"},
+			"error: artifact: systemd takes the archive, a downloaded one with its hash"},
 		{"a role that is not one",
 			map[string]string{"environment.yaml": "  hosts: [app1]\n  env: =>   hosts: [app1]\n  roles: {web: 1}\n  env:"},
 			`error: engine.roles: "web" is not a role`},

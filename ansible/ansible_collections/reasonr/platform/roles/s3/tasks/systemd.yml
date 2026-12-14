@@ -1,4 +1,105 @@
 ---
-- name: The s3 as Linux services
-  ansible.builtin.fail:
-    msg: "mode systemd comes with stage P5 of plan 0042"
+# RustFS as Linux services (plan 0042 §6): its static binary of the
+# environment's version; on several hosts one distributed store, two
+# drives each (s3-1…s3-N name them, the role hosts), erasure-coded.
+- name: unzip
+  ansible.builtin.package:
+    name: unzip
+    state: present
+  become: true
+
+- name: RustFS's user
+  ansible.builtin.user:
+    name: rustfs
+    system: true
+    shell: /usr/sbin/nologin
+    home: /opt/rustfs
+  become: true
+
+- name: Its drives
+  ansible.builtin.file:
+    path: "{{ item }}"
+    state: directory
+    owner: rustfs
+    group: rustfs
+    mode: "0750"
+  loop: [/opt/rustfs, /opt/rustfs/data0, /opt/rustfs/data1]
+  become: true
+
+- name: The binary
+  ansible.builtin.unarchive:
+    src: "https://github.com/rustfs/rustfs/releases/download/{{ reasonr_s3.version }}/rustfs-linux-{{ 'aarch64' if ansible_architecture in ['aarch64', 'arm64'] else 'x86_64' }}-musl-v{{ reasonr_s3.version }}.zip"
+    dest: /opt/rustfs
+    remote_src: true
+    creates: /opt/rustfs/rustfs-{{ reasonr_s3.version }}
+  become: true
+  register: rustfs_binary
+  notify: RustFS restarted
+
+- name: Its version's mark
+  ansible.builtin.copy:
+    content: ""
+    dest: /opt/rustfs/rustfs-{{ reasonr_s3.version }}
+    mode: "0644"
+  become: true
+  when: rustfs_binary is changed
+
+- name: Its settings
+  ansible.builtin.copy:
+    dest: /etc/default/rustfs
+    content: |
+      RUSTFS_ACCESS_KEY={{ reasonr_secrets['s3-access-key'] }}
+      RUSTFS_SECRET_KEY={{ reasonr_secrets['s3-secret-key'] }}
+      RUSTFS_ADDRESS=:9000
+      {% if groups['reasonr_s3'] | length > 1 %}
+      RUSTFS_VOLUMES=http://s3-{1...{{ groups['reasonr_s3'] | length }}}:9000/opt/rustfs/data{0...1}
+      {% else %}
+      RUSTFS_VOLUMES=/opt/rustfs/data0
+      {% endif %}
+    mode: "0600"
+  become: true
+  notify: RustFS restarted
+
+- name: The unit
+  ansible.builtin.copy:
+    dest: /etc/systemd/system/rustfs.service
+    content: |
+      # {{ ansible_managed }}
+      [Unit]
+      Description=RustFS (ReasonR's S3)
+      After=network-online.target
+      Wants=network-online.target
+
+      [Service]
+      User=rustfs
+      Group=rustfs
+      EnvironmentFile=/etc/default/rustfs
+      ExecStart=/opt/rustfs/rustfs $RUSTFS_VOLUMES
+      Restart=on-failure
+      LimitNOFILE=65536
+
+      [Install]
+      WantedBy=multi-user.target
+    mode: "0644"
+  become: true
+  notify: RustFS restarted
+
+- name: Running
+  ansible.builtin.systemd_service:
+    name: rustfs
+    enabled: true
+    state: started
+    daemon_reload: true
+  become: true
+
+- name: Restarted where it changed
+  ansible.builtin.meta: flush_handlers
+
+- name: Answering
+  ansible.builtin.uri:
+    url: "http://{{ reasonr_address }}:9000/health"
+  register: rustfs_up
+  until: rustfs_up.status == 200
+  retries: 90
+  delay: 2
+  check_mode: false

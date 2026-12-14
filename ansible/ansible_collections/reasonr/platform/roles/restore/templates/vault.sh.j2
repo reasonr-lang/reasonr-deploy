@@ -3,7 +3,34 @@
 # The drill's Vault: its newest snapshot restored into a scratch Vault,
 # unsealed with the environment's key, the KMS's key read from it.
 set -eu
+{% if reasonr_engine.mode == 'systemd' %}
+set -a; . /opt/reasonr/backup/s3.env; set +a
+tools() { /opt/reasonr/barman/bin/"$@"; }
+{% else %}
 tools() { docker run --rm --env-file /opt/reasonr/backup/s3.env -v {{ restore_dir }}:/out {% for h in reasonr_extra_hosts | default([]) %}--add-host {{ h }} {% endfor %} reasonr-postgres:{{ reasonr_postgres.version }} "$@"; }
+{% endif %}
+{% if reasonr_engine.mode == 'systemd' %}
+key=$(tools python /opt/reasonr/backup/upload.py latest vault)
+[ -n "$key" ] || { echo "no snapshot"; exit 1; }
+tools python /opt/reasonr/backup/upload.py get "$key" {{ restore_dir }}/vault.snap
+rm -rf {{ restore_dir }}/vault && mkdir -p {{ restore_dir }}/vault/data
+cat > {{ restore_dir }}/vault/vault.hcl <<HCL
+disable_mlock = true
+api_addr = "http://127.0.0.1:18200"
+cluster_addr = "http://127.0.0.1:18201"
+listener "tcp" {
+  address = "127.0.0.1:18200"
+  cluster_address = "127.0.0.1:18201"
+  tls_disable = 1
+}
+storage "raft" {
+  path = "{{ restore_dir }}/vault/data"
+  node_id = "drill"
+}
+HCL
+systemctl stop {{ restore_unit }}-vault 2>/dev/null || true
+systemd-run --unit {{ restore_unit }}-vault --collect /usr/local/bin/vault server -config={{ restore_dir }}/vault/vault.hcl >/dev/null
+{% else %}
 key=$(tools python3 /backup/upload.py latest vault)
 [ -n "$key" ] || { echo "no snapshot"; exit 1; }
 tools python3 /backup/upload.py get "$key" /out/vault.snap
@@ -11,11 +38,13 @@ docker rm -f {{ restore_project }}-vault >/dev/null 2>&1 || true
 docker run -d --name {{ restore_project }}-vault -p 18200:8200 --cap-add IPC_LOCK \
   -e VAULT_LOCAL_CONFIG='{"storage": {"raft": {"path": "/vault/file", "node_id": "drill"}}, "listener": [{"tcp": {"address": "0.0.0.0:8200", "tls_disable": true}}], "api_addr": "http://127.0.0.1:8200", "cluster_addr": "http://127.0.0.1:8201", "disable_mlock": true}' \
   hashicorp/vault:{{ reasonr_vault.version }} server >/dev/null
+{% endif %}
 V=http://127.0.0.1:18200
 until curl -fsS "$V/v1/sys/seal-status" >/dev/null 2>&1; do sleep 1; done
+python=python3; command -v python3 >/dev/null || python=/opt/reasonr/barman/bin/python
 init=$(curl -fsS -X PUT "$V/v1/sys/init" -d '{"secret_shares":1,"secret_threshold":1}')
-k=$(echo "$init" | python3 -c 'import json, sys; print(json.load(sys.stdin)["keys_base64"][0])')
-r=$(echo "$init" | python3 -c 'import json, sys; print(json.load(sys.stdin)["root_token"])')
+k=$(echo "$init" | $python -c 'import json, sys; print(json.load(sys.stdin)["keys_base64"][0])')
+r=$(echo "$init" | $python -c 'import json, sys; print(json.load(sys.stdin)["root_token"])')
 curl -fsS -X PUT "$V/v1/sys/unseal" -d "{\"key\":\"$k\"}" >/dev/null
 until curl -fsS -H "X-Vault-Token: $r" "$V/v1/sys/leader" | grep -q '"is_self":true'; do sleep 1; done
 curl -fsS -H "X-Vault-Token: $r" -X POST --data-binary @{{ restore_dir }}/vault.snap "$V/v1/sys/storage/raft/snapshot-force"

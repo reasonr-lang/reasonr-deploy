@@ -50,7 +50,7 @@ var Servers = map[string][]string{
 
 // Rendered are the ways a renderer exists for: the others are described
 // and checked, not deployed yet (the stages of plan 0042).
-var Rendered = map[string]bool{env.Compose: true, env.Kubernetes: true}
+var Rendered = map[string]bool{env.Compose: true, env.Kubernetes: true, env.Systemd: true}
 
 // supports reports whether the engine's way takes a dependency's placement
 // (plan 0042 §4).
@@ -92,8 +92,11 @@ func Environment(e *env.Environment, manifest string) []Problem {
 			warnf("artifact.image: production should name the image by digest, the one staging ran")
 		}
 	case env.Systemd:
-		if e.Artifact.Archive == "" || e.Artifact.SHA256 == "" {
-			errf("artifact: systemd takes the archive and its hash (artifact.archive, artifact.sha256)")
+		// A released archive is named by its hash; one the platform builds
+		// is hashed as it is rendered.
+		remote := strings.Contains(e.Artifact.Archive, "://")
+		if e.Artifact.Archive == "" || remote && e.Artifact.SHA256 == "" {
+			errf("artifact: systemd takes the archive, a downloaded one with its hash (artifact.archive, artifact.sha256)")
 		}
 	}
 

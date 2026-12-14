@@ -23,8 +23,44 @@
     mode: "0600"
   become: true
 
+- name: The way
+  ansible.builtin.set_fact:
+    backup_systemd: "{{ reasonr_engine.mode == 'systemd' }}"
+    # The backups' Python with boto3: the image's in Compose, Barman
+    # Cloud's virtual environment on Linux services.
+    backup_python: >-
+      {{ '/opt/reasonr/barman/bin/python' if reasonr_engine.mode == 'systemd' else
+         'docker run --rm --env-file /opt/reasonr/backup/s3.env -v /opt/reasonr/backup/out:/out '
+         ~ (reasonr_extra_hosts | default([]) | map('regex_replace', '^', '--add-host ') | join(' '))
+         ~ ' reasonr-postgres:' ~ reasonr_postgres.version ~ ' python3' }}
+    backup_scripts: "{{ '/opt/reasonr/backup' if reasonr_engine.mode == 'systemd' else '/backup' }}"
+
+- name: Linux services, Barman Cloud's environment where PostgreSQL does not make it
+  when: backup_systemd and 'reasonr_postgres' not in group_names
+  block:
+    - name: Python's venv
+      ansible.builtin.package:
+        name: "{{ 'python3-venv' if ansible_os_family == 'Debian' else 'python3' }}"
+        state: present
+      become: true
+    - name: boto3
+      ansible.builtin.pip:
+        name: [boto3]
+        virtualenv: /opt/reasonr/barman
+        virtualenv_command: python3 -m venv
+      become: true
+
+- name: Linux services, the backups' scripts in Python
+  when: backup_systemd
+  ansible.builtin.copy:
+    src: "{{ role_path }}/../postgres/files/{{ item }}"
+    dest: /opt/reasonr/backup/{{ item }}
+    mode: "0644"
+  loop: [bucket.py, upload.py]
+  become: true
+
 - name: The backups' image where PostgreSQL does not build it
-  when: "'reasonr_postgres' not in group_names"
+  when: not backup_systemd and 'reasonr_postgres' not in group_names
   block:
     - name: Its context
       ansible.builtin.copy:
@@ -46,10 +82,7 @@
       become: true
 
 - name: The bucket, versioned and locked
-  ansible.builtin.command: >-
-    docker run --rm --env-file /opt/reasonr/backup/s3.env
-    {% for h in reasonr_extra_hosts | default([]) %}--add-host {{ h }} {% endfor %}
-    reasonr-postgres:{{ reasonr_postgres.version }} python3 /backup/bucket.py
+  ansible.builtin.shell: set -a; . /opt/reasonr/backup/s3.env; set +a; {{ backup_python }} {{ backup_scripts }}/bucket.py
   run_once: true
   register: bucket
   changed_when: false
@@ -85,6 +118,12 @@
         body_format: json
         body: {policies: [reasonr-snapshot], period: 768h, display_name: reasonr-snapshot}
       register: made_snapshot_token
+    - name: Its directory
+      ansible.builtin.file:
+        path: /opt/reasonr/vault
+        state: directory
+        mode: "0750"
+      become: true
     - name: Kept on the host
       when: not snapshot_token.stat.exists
       ansible.builtin.copy:
@@ -125,7 +164,7 @@
   ansible.builtin.command: systemctl start reasonr-backup-postgres.service
   args:
     creates: /opt/reasonr/backup/postgres-pg{{ reasonr_postgres.version }}.first
-  when: "'reasonr_postgres' in group_names and inventory_hostname == groups['reasonr_postgres'][0]"
+  when: "'reasonr_postgres' in group_names"
   become: true
 
 - name: Its mark
@@ -134,5 +173,5 @@
     state: touch
     modification_time: preserve
     access_time: preserve
-  when: "'reasonr_postgres' in group_names and inventory_hostname == groups['reasonr_postgres'][0]"
+  when: "'reasonr_postgres' in group_names"
   become: true

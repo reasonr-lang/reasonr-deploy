@@ -53,6 +53,9 @@ type Artifact struct {
 	Image   string `yaml:"image"`
 	Archive string `yaml:"archive"`
 	SHA256  string `yaml:"sha256"`
+	// Entrypoint is the engine's binary in the archive (the image's
+	// entry point); /reasonrd by default.
+	Entrypoint string `yaml:"entrypoint"`
 	// Model is the model's sources the engine compiles at start, until it
 	// starts from a built program (roadmap item 33.1); relative to the
 	// platform.

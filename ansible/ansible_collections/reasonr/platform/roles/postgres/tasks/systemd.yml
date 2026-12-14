@@ -1,4 +1,56 @@
 ---
-- name: The postgres as Linux services
-  ansible.builtin.fail:
-    msg: "mode systemd comes with stage P5 of plan 0042"
+# PostgreSQL as Linux services is the Patroni cluster autobase made
+# (vitabaks.autobase.deploy_pgcluster, before this role); here its WAL's
+# archive: Barman Cloud in a virtual environment of its own, the format the
+# other ways keep, and the S3's access for the postgres user.
+- name: Python's venv
+  ansible.builtin.package:
+    name: "{{ 'python3-venv' if ansible_os_family == 'Debian' else 'python3' }}"
+    state: present
+  become: true
+  when: reasonr_s3 is defined
+
+- name: Barman Cloud's dependencies, built already (psycopg2-binary)
+  ansible.builtin.pip:
+    name: [psycopg2-binary, boto3, python-dateutil, argcomplete]
+    virtualenv: /opt/reasonr/barman
+    virtualenv_command: python3 -m venv
+  become: true
+  when: reasonr_s3 is defined
+
+- name: Barman Cloud
+  ansible.builtin.pip:
+    name: barman==3.21.0
+    extra_args: --no-deps
+    virtualenv: /opt/reasonr/barman
+  become: true
+  when: reasonr_s3 is defined
+
+- name: The postgres user's home
+  ansible.builtin.command: getent passwd postgres
+  register: postgres_user
+  changed_when: false
+  when: reasonr_s3 is defined
+
+- name: The postgres user's AWS directory
+  ansible.builtin.file:
+    path: "{{ postgres_user.stdout.split(':')[5] }}/.aws"
+    state: directory
+    owner: postgres
+    group: postgres
+    mode: "0700"
+  become: true
+  when: reasonr_s3 is defined
+
+- name: The S3's access for the WAL's archive
+  ansible.builtin.copy:
+    dest: "{{ postgres_user.stdout.split(':')[5] }}/.aws/credentials"
+    content: |
+      [default]
+      aws_access_key_id = {{ reasonr_secrets['s3-access-key'] }}
+      aws_secret_access_key = {{ reasonr_secrets['s3-secret-key'] }}
+    owner: postgres
+    group: postgres
+    mode: "0600"
+  become: true
+  when: reasonr_s3 is defined
