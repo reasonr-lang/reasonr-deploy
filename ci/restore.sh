@@ -99,8 +99,8 @@ wait_job() {
   say "$1: $(kubectl -n "$ns" logs "job/$1" --tail=1 2>/dev/null | cut -c1-200)"
 }
 wait_job restore-replay
-for job in $(kubectl -n "$ns" get jobs -o name | grep restore-verify-); do
-  wait_job "${job#job/}"
+for t in ${TENANTS:-default}; do
+  wait_job "restore-verify-$t"
 done
 
 # The engine released.
