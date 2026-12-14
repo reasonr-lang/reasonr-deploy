@@ -49,7 +49,7 @@
   become: true
 
 - name: PostgreSQL's base backup before the point, its WAL to the point
-  ansible.builtin.command: sudo -u postgres sh {{ restore_dir }}/postgres.sh
+  ansible.builtin.command: sudo -H -u postgres sh {{ restore_dir }}/postgres.sh
   args:
     chdir: /tmp
   register: restore_base
@@ -58,7 +58,7 @@
 - name: The cluster beside, recovering to the point
   ansible.builtin.command: >-
     sudo -u postgres {{ restore_pgbin }}/pg_ctl -D {{ restore_pgdata }} -l {{ restore_dir }}/postgres.log -w -t 600
-    -o "-c port=15432 -c listen_addresses=127.0.0.1 -c archive_mode=off -c unix_socket_directories=/tmp -c hba_file={{ restore_pgdata }}/pg_hba.conf -c ident_file={{ restore_pgdata }}/pg_ident.conf -c cluster_name={{ restore_unit }}"
+    -o "-c port=15432 -c listen_addresses=127.0.0.1 -c archive_mode=off -c logging_collector=off -c shared_buffers=128MB -c unix_socket_directories=/tmp -c hba_file={{ restore_pgdata }}/pg_hba.conf -c ident_file={{ restore_pgdata }}/pg_ident.conf -c cluster_name={{ restore_unit }}"
     start
   args:
     chdir: /tmp
@@ -92,10 +92,12 @@
   ansible.builtin.command: "{{ restore_run }} {{ reasonr_artifact.entrypoint }} migrate --model /model --config /etc/reasonr/engine.yaml"
   become: true
 
+# A second EnvironmentFile overrides the first (Environment= would not).
 - name: The forget journal replayed from the environment's own, before any traffic
   ansible.builtin.shell: >-
-    j=$(grep '^{{ reasonr_restore.journal_env }}=' /opt/reasonr/engine/env | cut -d= -f2-);
-    {{ restore_run }} -p "Environment={{ reasonr_restore.journal_env }}=$j"
+    grep '^{{ reasonr_restore.journal_env }}=' /opt/reasonr/engine/env > {{ restore_dir }}/journal &&
+    chmod 600 {{ restore_dir }}/journal &&
+    {{ restore_run }} -p EnvironmentFile={{ restore_dir }}/journal
     {{ reasonr_artifact.entrypoint }} sensitive replay --since {{ reasonr_restore.since }} --model /model --config /etc/reasonr/engine.yaml
   register: replay
   become: true
