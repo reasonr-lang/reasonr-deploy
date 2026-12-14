@@ -4,6 +4,8 @@
 //	reasonr-deploy check [-C platform] [-m components.yaml] [env…]
 //	reasonr-deploy render [-C platform] [-o dir] [--repo URL --path P] [--image ref] [--preview name] env
 //	reasonr-deploy image [-C platform] [--tag T] [--registry R] [--push] env
+//	reasonr-deploy restore [-C platform] [--to time] [--into name] env
+//	reasonr-deploy drill [-C platform] [--to time] env
 //	reasonr-deploy needs [-C platform] env
 //	reasonr-deploy secrets [-C platform] [--kubernetes [--preview name]] env
 package main
@@ -16,11 +18,14 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"time"
 
+	"github.com/tycheg/reasonr-deploy/ci"
 	"github.com/tycheg/reasonr-deploy/internal/check"
 	"github.com/tycheg/reasonr-deploy/internal/env"
 	"github.com/tycheg/reasonr-deploy/internal/needs"
 	"github.com/tycheg/reasonr-deploy/internal/render"
+	"github.com/tycheg/reasonr-deploy/internal/restore"
 )
 
 func main() { os.Exit(run(os.Args[1:], os.Stdout, os.Stderr)) }
@@ -45,6 +50,10 @@ func run(args []string, stdout, stderr io.Writer) int {
 		return secretsCmd(args[1:], stdout, stderr)
 	case "image":
 		return imageCmd(args[1:], stdout, stderr)
+	case "restore":
+		return restoreCmd("restore", args[1:], stdout, stderr)
+	case "drill":
+		return restoreCmd("drill", args[1:], stdout, stderr)
 	case "help", "-h", "--help":
 		usage(stdout)
 		return 0
@@ -68,6 +77,11 @@ func usage(w io.Writer) {
   image env      a Kubernetes environment's engine image: the artifact's
                  with the model and its modules (--tag, --registry,
                  --push)
+  restore env    the environment's backups restored into <env>-<into> beside
+                 it, every store to one point (--to, the latest by default),
+                 the forget journal replayed before any traffic
+  drill env      the restore checked, its time to recover measured, then
+                 deleted: the monthly drill
   needs env      the dependencies the platform needs, and why
   secrets env    makes the files of the secrets marked generate that are
                  missing (a local or a scratch environment); --kubernetes
@@ -140,6 +154,9 @@ func renderCmd(args []string, stdout, stderr io.Writer) int {
 	path := fl.String("path", "", "kubernetes: the rendered directory's path in it (default: -o relative to the platform)")
 	image := fl.String("image", "", "kubernetes: the engine's image (reasonr-deploy image prints it) in place of the artifact's")
 	preview := fl.String("preview", "", "kubernetes: a pull request's preview environment <env>-<preview>, in its own namespace")
+	restoreFrom := fl.String("restore-from", "", "kubernetes: made from this environment's backups (with --preview: beside it)")
+	restoreTo := fl.String("restore-to", "", "kubernetes: --restore-from to this time (RFC 3339); the latest by default")
+	hold := fl.Bool("hold", false, "kubernetes: the engine at no replicas (a restore before its forget journal is replayed)")
 	if err := fl.Parse(args); err != nil || fl.NArg() != 1 {
 		fmt.Fprintln(stderr, "reasonr-deploy: render takes the environment: reasonr-deploy render staging")
 		return 2
@@ -167,7 +184,21 @@ func renderCmd(args []string, stdout, stderr io.Writer) int {
 		if p == "" {
 			p, _ = filepath.Rel(*root, *out)
 		}
-		files, err = render.Kubernetes(e, *out, render.GitOps{Repo: *repo, Revision: *revision, Path: p, Image: *image, Preview: *preview})
+		g := render.GitOps{Repo: *repo, Revision: *revision, Path: p, Image: *image, Preview: *preview, Hold: *hold}
+		if *restoreFrom != "" {
+			from, err := env.Load(*root, *restoreFrom)
+			if err != nil {
+				fmt.Fprintf(stderr, "reasonr-deploy: %v\n", err)
+				return 2
+			}
+			p, err := restore.Make(from, *restoreTo, time.Now().UTC())
+			if err != nil {
+				fmt.Fprintf(stderr, "reasonr-deploy: restore: %v\n", err)
+				return 1
+			}
+			g.Restore = &render.Restore{From: from.Name, To: *restoreTo, Since: p.Since.Format(time.RFC3339), JournalEnv: p.JournalEnv, Tenants: p.Tenants}
+		}
+		files, err = render.Kubernetes(e, *out, g)
 	} else {
 		files, err = render.Ansible(e, *out)
 	}
@@ -257,6 +288,55 @@ func imageCmd(args []string, stdout, stderr io.Writer) int {
 		image = strings.TrimSpace(digest.String())
 	}
 	fmt.Fprintln(stdout, image)
+	return 0
+}
+
+// restoreCmd is reasonr-deploy restore|drill: the plan keeping the three
+// rules of plan 0042 §8, then ci/restore.sh (Kubernetes) with the
+// GitOps repository GITOPS_URL.
+func restoreCmd(name string, args []string, stdout, stderr io.Writer) int {
+	fl, root, _ := flags(name, stderr)
+	to := fl.String("to", "", "the point every store goes to (RFC 3339); the latest by default")
+	into := fl.String("into", "restore", "restore: the environment made beside, <env>-<into>")
+	if err := fl.Parse(args); err != nil || fl.NArg() != 1 {
+		fmt.Fprintf(stderr, "reasonr-deploy: %s takes the environment\n", name)
+		return 2
+	}
+	e, err := env.Load(*root, fl.Arg(0))
+	if err != nil {
+		fmt.Fprintf(stderr, "reasonr-deploy: %v\n", err)
+		return 2
+	}
+	if e.Deploy != env.Kubernetes {
+		fmt.Fprintf(stderr, "reasonr-deploy: %s of an environment deployed by %s: the collection's playbook restore.yml\n", name, e.Deploy)
+		return 2
+	}
+	p, err := restore.Make(e, *to, time.Now().UTC())
+	if err != nil {
+		fmt.Fprintf(stderr, "reasonr-deploy: %s: %v\n", name, err)
+		return 1
+	}
+	fmt.Fprintf(stdout, "%s %s %s\n", name, e.Name, p)
+	if os.Getenv("GITOPS_URL") == "" {
+		fmt.Fprintf(stderr, "reasonr-deploy: %s: set GITOPS_URL (and GITOPS_TOKEN): the GitOps repository Argo CD reads\n", name)
+		return 2
+	}
+	self, err := os.Executable()
+	if err != nil {
+		fmt.Fprintf(stderr, "reasonr-deploy: %v\n", err)
+		return 1
+	}
+	if name == "drill" {
+		*into = "drill"
+	}
+	cmd := exec.Command("bash", "-c", ci.Restore)
+	cmd.Dir, cmd.Stdout, cmd.Stderr = *root, stdout, stderr
+	cmd.Env = append(os.Environ(), "ENVIRONMENT="+e.Name, "INTO="+*into, "TO="+*to, "REASONR_DEPLOY_BIN="+self,
+		fmt.Sprintf("DRILL=%t", name == "drill"))
+	if err := cmd.Run(); err != nil {
+		fmt.Fprintf(stderr, "reasonr-deploy: %s: %v\n", name, err)
+		return 1
+	}
 	return 0
 }
 
