@@ -23,7 +23,8 @@
     name: keycloak
     system: true
     shell: /usr/sbin/nologin
-    home: /opt/keycloak
+    # Not /opt/keycloak: that is the link to the current distribution.
+    home: /var/lib/keycloak
   become: true
 
 - name: The distribution
@@ -108,10 +109,10 @@
   become: true
   notify: Keycloak restarted
 
-- name: Built for PostgreSQL
-  ansible.builtin.command: /opt/keycloak/bin/kc.sh build --db=postgres --health-enabled=true
+- name: Built for PostgreSQL (the distribution ships unbuilt)
+  ansible.builtin.shell: /opt/keycloak/bin/kc.sh build --db=postgres --health-enabled=true && touch /opt/keycloak/.built
   args:
-    creates: /opt/keycloak/lib/quarkus/build-system.properties
+    creates: /opt/keycloak/.built
   become: true
   become_user: keycloak
 

@@ -1,6 +1,6 @@
 ---
 - name: Keycloak rebuilt
-  ansible.builtin.command: /opt/keycloak/bin/kc.sh build --db=postgres --health-enabled=true
+  ansible.builtin.shell: /opt/keycloak/bin/kc.sh build --db=postgres --health-enabled=true && touch /opt/keycloak/.built
   become: true
   become_user: keycloak
   notify: Keycloak restarted

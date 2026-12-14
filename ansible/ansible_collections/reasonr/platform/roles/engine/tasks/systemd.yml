@@ -14,7 +14,6 @@
   ansible.builtin.copy:
     src: "{{ reasonr_artifact.archive }}"
     dest: /opt/reasonr/engine/release.tar.gz
-    checksum: "{{ reasonr_artifact.sha256 | default(omit, true) }}"
     mode: "0640"
   become: true
 
@@ -24,6 +23,13 @@
     checksum_algorithm: sha256
   register: release_archive
   become: true
+
+- name: The archive is the release's (its SHA-256)
+  ansible.builtin.assert:
+    that: release_archive.stat.checksum == reasonr_artifact.sha256
+    fail_msg: "the archive's SHA-256 is {{ release_archive.stat.checksum }}, the release's {{ reasonr_artifact.sha256 }}"
+    quiet: true
+  when: reasonr_artifact.sha256 | default('') != ''
 
 - name: The release the archive is, by its checksum
   ansible.builtin.set_fact:
@@ -44,6 +50,14 @@
     creates: "{{ release_root }}{{ reasonr_artifact.entrypoint }}"
   become: true
 
+- name: The mount points in it (systemd creates none on some distributions)
+  ansible.builtin.shell: |
+    mkdir -p {{ release_root }}/etc/reasonr {{ release_root }}/model {{ release_root }}/modules {{ release_root }}/backup
+    touch {{ release_root }}/etc/reasonr/engine.yaml {{ release_root }}/etc/hosts {{ release_root }}/etc/resolv.conf
+  args:
+    creates: "{{ release_root }}/etc/reasonr/engine.yaml"
+  become: true
+
 - name: The current release
   ansible.builtin.file:
     src: "{{ release_root }}"
@@ -56,12 +70,12 @@
 - name: The configuration, the model, its modules
   ansible.builtin.include_tasks: files.yml
 
-- name: The engine's environment, the host's alone
+- name: The engine's environment, the host's alone, quoted (a key spans lines)
   ansible.builtin.copy:
     dest: /opt/reasonr/engine/env
     content: |
       {% for k, v in (reasonr_engine.env | default({})).items() %}
-      {{ k }}={{ v }}
+      {{ k }}="{{ v | replace('\\', '\\\\') | replace('"', '\\"') }}"
       {% endfor %}
       {% set modules = [] %}{% for m in reasonr_modules | default([]) %}{% set _ = modules.append(m.path + '=/modules/' + loop.index0 | string) %}{% endfor %}
       REASONR_MODULES={{ modules | join(';') }}
@@ -84,13 +98,14 @@
       RootDirectory=/opt/reasonr/engine/root
       BindReadOnlyPaths=/opt/reasonr/engine/engine.yaml:/etc/reasonr/engine.yaml /opt/reasonr/engine/model:/model /opt/reasonr/engine/modules:/modules /etc/hosts /etc/resolv.conf
       EnvironmentFile=/opt/reasonr/engine/env
-      ExecStart={{ reasonr_artifact.entrypoint }} serve --model /model --config /etc/reasonr/engine.yaml{{ '' if item.key == 'all' else ' --roles ' ~ item.key }}
+      ExecStart={{ reasonr_artifact.entrypoint }} serve --model /model --config /etc/reasonr/engine.yaml{{ '' if item.key == 'all' else ' --roles ' ~ item.key }}{{ '' if item.key == 'all' or 'api' in item.key.split(',') else ' --listen :' ~ (8081 + loop_index) }}
       Restart=on-failure
 
       [Install]
       WantedBy=multi-user.target
     mode: "0644"
   loop: "{{ reasonr_engine.roles | dict2items }}"
+  loop_control: {index_var: loop_index}
   become: true
   notify: Restart the engine
 

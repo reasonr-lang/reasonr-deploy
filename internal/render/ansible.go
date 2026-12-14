@@ -482,6 +482,24 @@ func Ansible(e *env.Environment, out string) ([]string, error) {
 		})
 	}
 	if pgPatroni {
+		// PostgreSQL's major update (plan 0042 §6): the environment's version
+		// above the cluster's running major runs autobase's pg_upgrade first.
+		v := e.Dependencies["postgres"].Version
+		plays = append(plays, map[string]any{
+			"name": "the PostgreSQL cluster's running major", "hosts": "master", "gather_facts": false,
+			"tasks": []any{
+				map[string]any{"name": "Patroni's state", "ansible.builtin.uri": map[string]any{
+					"url": "http://{{ bind_address }}:8008/patroni", "validate_certs": false}, "register": "patroni_state", "failed_when": false, "check_mode": false},
+				map[string]any{"name": "Its major, on every member", "ansible.builtin.set_fact": map[string]any{
+					"reasonr_pg_running": "{{ ((patroni_state.json.server_version | int) // 10000) | string if patroni_state.status | default(0) == 200 else '' }}"},
+					"delegate_to": "{{ item }}", "delegate_facts": true, "loop": "{{ groups['postgres_cluster'] }}"},
+			},
+		})
+		plays = append(plays, map[string]any{
+			"import_playbook": "vitabaks.autobase.pg_upgrade",
+			"when":            fmt.Sprintf("reasonr_pg_running | default('') != '' and reasonr_pg_running | int < %s", v),
+			"vars":            map[string]any{"pg_old_version": "{{ reasonr_pg_running }}", "pg_new_version": v},
+		})
 		plays = append(plays, map[string]any{"import_playbook": "vitabaks.autobase.deploy_pgcluster"})
 	}
 	if e.Deploy == env.Compose {
