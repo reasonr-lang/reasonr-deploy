@@ -53,6 +53,8 @@ func vaultValues() map[string]any {
 			"standalone":  map[string]any{"enabled": true, "config": vaultHCL},
 			"dataStorage": map[string]any{"enabled": true, "size": "1Gi"},
 			"service":     map[string]any{"port": Ports["vault"]},
+			// No Kubernetes auth: no binding of the cluster's to share.
+			"authDelegator": map[string]any{"enabled": false},
 		},
 		"injector": map[string]any{"enabled": false},
 	}
@@ -77,16 +79,25 @@ while true; do
   sleep 3
   st=$(curl -fsS "$V/v1/sys/seal-status") || continue
   if [ "$(jq -r .initialized <<<"$st")" = false ]; then
+    if [ -n "${RESTORE:-}" ]; then
+      # A restore: the snapshot fetched first (latest: the newest), so a
+      # failure leaves Vault as it was.
+      snap=$RESTORE
+      if [ "$snap" = latest ]; then
+        snap=$(aws --endpoint-url "$S3" s3 ls "s3://$BUCKET/vault/" | awk '{print $4}' | sort | tail -1)
+        [ -n "$snap" ] && snap=vault/$snap
+      fi
+      [ -n "$snap" ] && aws --endpoint-url "$S3" s3 cp --quiet "s3://$BUCKET/$snap" /tmp/vault.snap || { echo "vault: no snapshot yet"; continue; }
+    fi
     init=$(curl -fsS -X PUT "$V/v1/sys/init" -d '{"secret_shares":1,"secret_threshold":1}') || continue
     key=$(jq -r '.keys_base64[0]' <<<"$init")
     root=$(jq -r .root_token <<<"$init")
     if [ -n "${RESTORE:-}" ]; then
-      # A drill: the new Vault takes the snapshot, then the keys it was made with.
+      # The new Vault takes the snapshot, then the keys it was made with.
       curl -fsS -X PUT "$V/v1/sys/unseal" -d "{\"key\":\"$key\"}" >/dev/null
       until call "$root" "$V/v1/sys/leader" | jq -e .is_self >/dev/null; do sleep 2; done
-      aws --endpoint-url "$S3" s3 cp "s3://$BUCKET/$RESTORE" /tmp/vault.snap || exit 1
       call "$root" -X POST --data-binary @/tmp/vault.snap "$V/v1/sys/storage/raft/snapshot-force" || exit 1
-      echo "vault: restored from $RESTORE"
+      echo "vault: restored from $snap"
     else
       kubectl create secret generic vault-keys --from-literal=unseal="$key" --from-literal=root="$root" || exit 1
       echo "vault: initialised; copy the Secret vault-keys offline"

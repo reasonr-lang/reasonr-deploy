@@ -6,7 +6,9 @@
 # takes traffic, nothing older than the backups' retention. With
 # DRILL=true it is the monthly drill: the restore checked (the replay,
 # every tenant's verify, the readiness), its time to recover measured, the
-# environment deleted.
+# environment deleted. CHECK, a command run against the restored
+# environment (its namespace in NS) before the time is taken: the smoke
+# and acceptance tests, a forgotten subject checked forgotten.
 #
 # Kubernetes: the environment rendered with its backups as the source
 # (PostgreSQL recovered by CloudNativePG, Vault from its latest snapshot
@@ -48,8 +50,18 @@ refresh() {
   done
 }
 teardown() {
-  kubectl -n argocd delete application "$name-root" --ignore-not-found --wait=true --timeout=5m >/dev/null || true
+  say "deleting $name"
+  kubectl -n argocd delete application "$name-root" --ignore-not-found --wait=true --timeout=3m >/dev/null 2>&1 || true
+  # What did not go by its finalizers in time goes without them: the
+  # Applications, the hooks' jobs, the operators' resources.
+  for a in $(kubectl -n argocd get application -o name | grep "/$name-"); do
+    kubectl -n argocd patch "$a" --type merge -p '{"metadata":{"finalizers":null}}' >/dev/null 2>&1 || true
+    kubectl -n argocd delete "$a" --wait=false >/dev/null 2>&1 || true
+  done
   kubectl delete namespace "$ns" --ignore-not-found --wait=false >/dev/null || true
+  for r in $(kubectl -n "$ns" get jobs,clusters.postgresql.cnpg.io,keycloakrealmimports -o name 2>/dev/null); do
+    kubectl -n "$ns" patch "$r" --type merge -p '{"metadata":{"finalizers":null}}' >/dev/null 2>&1 || true
+  done
   rm -rf "${gitops:?}/$path"
   publish "Remove $name" || true
 }
@@ -58,7 +70,8 @@ if [ "${DRILL:-}" = true ]; then
 fi
 
 # The engine's image is the environment's.
-image=$(kubectl -n "$src" get deployment -l app=engine -o jsonpath='{.items[0].spec.template.spec.containers[0].image}')
+engines() { kubectl -n "$1" get deployment -o name | grep '/engine-'; }
+image=$(kubectl -n "$src" get "$(engines "$src" | head -1)" -o jsonpath='{.spec.template.spec.containers[0].image}')
 render() {
   rm -rf "${gitops:?}/$path"
   deploy render -o "$gitops/$path" --repo "${GITOPS_REPO:-$GITOPS_URL}" --path "$path" --image "$image" \
@@ -96,9 +109,12 @@ publish "Restore $ENVIRONMENT into $name, released"
 refresh
 until kubectl -n "$ns" get deployment engine-api >/dev/null 2>&1 &&
   [ "$(kubectl -n "$ns" get deployment engine-api -o jsonpath='{.spec.replicas}')" != 0 ]; do sleep 5; done
-kubectl -n "$ns" rollout status deployment -l app=engine --timeout=15m >/dev/null 2>&1 ||
-  for d in $(kubectl -n "$ns" get deployment -l app=engine -o name); do kubectl -n "$ns" rollout status "$d" --timeout=15m >/dev/null; done
+for d in $(engines "$ns"); do kubectl -n "$ns" rollout status "$d" --timeout=15m >/dev/null; done
 kubectl -n "$ns" exec deployment/vault-keeper -- curl -fsS http://engine:8080/readyz >/dev/null
+if [ -n "${CHECK:-}" ]; then
+  NS=$ns sh -c "$CHECK"
+  say "checked: $CHECK"
+fi
 rto=$(( $(date +%s) - started ))
 say "ready: the time to recover $((rto / 60))m$((rto % 60))s"
 echo "RTO=$rto"

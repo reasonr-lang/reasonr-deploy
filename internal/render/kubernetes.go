@@ -308,7 +308,9 @@ func Kubernetes(e *env.Environment, out string, g GitOps) ([]string, error) {
 		probe := map[string]any{"httpGet": map[string]any{"path": "/readyz", "port": Ports["engine"]}, "periodSeconds": 5, "failureThreshold": 60}
 		c["readinessProbe"] = probe
 		c["livenessProbe"] = map[string]any{"httpGet": map[string]any{"path": "/healthz", "port": Ports["engine"]}, "periodSeconds": 10, "initialDelaySeconds": 60}
-		docs = append(docs, map[string]any{"apiVersion": "apps/v1", "kind": "Deployment", "metadata": meta(name, 4),
+		m := meta(name, 4)
+		m["labels"] = labels
+		docs = append(docs, map[string]any{"apiVersion": "apps/v1", "kind": "Deployment", "metadata": m,
 			"spec": map[string]any{"replicas": replicas(e.Engine.Roles[r]), "selector": map[string]any{"matchLabels": labels},
 				// Rolling: one at a time, the new one ready first.
 				"strategy": map[string]any{"type": "RollingUpdate", "rollingUpdate": map[string]any{"maxUnavailable": 0, "maxSurge": 1}},
