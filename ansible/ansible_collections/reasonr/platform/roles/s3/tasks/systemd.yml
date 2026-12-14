@@ -1,7 +1,8 @@
 ---
 # RustFS as Linux services (plan 0042 §6): its static binary of the
-# environment's version; on several hosts one distributed store, two
-# drives each (s3-1…s3-N name them, the role hosts), erasure-coded.
+# environment's version; on several hosts one distributed store, a drive
+# each (s3-1…s3-N name them, the role hosts), erasure-coded: RustFS takes
+# no two drives on one physical disk.
 - name: unzip
   ansible.builtin.package:
     name: unzip
@@ -23,7 +24,7 @@
     owner: rustfs
     group: rustfs
     mode: "0750"
-  loop: [/opt/rustfs, /opt/rustfs/data0, /opt/rustfs/data1]
+  loop: [/opt/rustfs, /opt/rustfs/data0]
   become: true
 
 - name: The binary
@@ -52,7 +53,7 @@
       RUSTFS_SECRET_KEY={{ reasonr_secrets['s3-secret-key'] }}
       RUSTFS_ADDRESS=:9000
       {% if groups['reasonr_s3'] | length > 1 %}
-      RUSTFS_VOLUMES=http://s3-{1...{{ groups['reasonr_s3'] | length }}}:9000/opt/rustfs/data{0...1}
+      RUSTFS_VOLUMES=http://s3-{1...{{ groups['reasonr_s3'] | length }}}:9000/opt/rustfs/data0
       {% else %}
       RUSTFS_VOLUMES=/opt/rustfs/data0
       {% endif %}
@@ -64,7 +65,7 @@
   ansible.builtin.copy:
     dest: /etc/systemd/system/rustfs.service
     content: |
-      # {{ ansible_managed }}
+      # Managed by the collection reasonr.platform: do not edit.
       [Unit]
       Description=RustFS (ReasonR's S3)
       After=network-online.target

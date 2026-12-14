@@ -73,7 +73,7 @@
   ansible.builtin.copy:
     dest: "/etc/systemd/system/reasonr-engine-{{ item.key | replace(',', '-') }}.service"
     content: |
-      # {{ ansible_managed }}
+      # Managed by the collection reasonr.platform: do not edit.
       [Unit]
       Description=ReasonR's engine: {{ item.key }}
       After=network-online.target

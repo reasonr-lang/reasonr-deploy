@@ -3,20 +3,12 @@
 # environment's version, raft on every host of the part, the members
 # joining the first; then initialised, unsealed and set up as in Compose.
 - name: The newest release of the version
-  ansible.builtin.uri:
-    url: https://releases.hashicorp.com/vault/index.json
-    return_content: true
-  register: vault_index
-  run_once: true
-  delegate_to: localhost
-  become: false
-
-- name: Its number
   ansible.builtin.set_fact:
     vault_release: >-
-      {{ vault_index.json.versions.keys()
+      {{ (lookup('ansible.builtin.url', 'https://releases.hashicorp.com/vault/index.json', split_lines=False) | from_json).versions.keys()
          | select('match', '^' ~ (reasonr_vault.version | regex_escape) ~ '\.[0-9]+$')
          | list | community.general.version_sort | last }}
+  run_once: true
 
 - name: unzip
   ansible.builtin.package:

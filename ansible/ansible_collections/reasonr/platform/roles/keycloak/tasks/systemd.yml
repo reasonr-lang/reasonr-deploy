@@ -4,20 +4,13 @@
 # for PostgreSQL; the members of the part share its database and its
 # cluster's caches; the first imports the realms made from the model.
 - name: The newest release of the version
-  ansible.builtin.uri:
-    url: https://api.github.com/repos/keycloak/keycloak/releases?per_page=100
-    return_content: true
-  register: keycloak_releases
-  run_once: true
-  delegate_to: localhost
-  become: false
-
-- name: Its number
   ansible.builtin.set_fact:
     keycloak_release: >-
-      {{ keycloak_releases.json | map(attribute='tag_name')
+      {{ lookup('ansible.builtin.url', 'https://api.github.com/repos/keycloak/keycloak/releases?per_page=100', split_lines=False)
+         | from_json | map(attribute='tag_name')
          | select('match', '^' ~ (reasonr_keycloak.version | regex_escape) ~ '\.[0-9]+$')
          | list | community.general.version_sort | last }}
+  run_once: true
 
 - name: Java 21 and unzip
   ansible.builtin.package:
@@ -95,7 +88,7 @@
   ansible.builtin.copy:
     dest: /etc/systemd/system/keycloak.service
     content: |
-      # {{ ansible_managed }}
+      # Managed by the collection reasonr.platform: do not edit.
       [Unit]
       Description=Keycloak (ReasonR's people)
       After=network-online.target
