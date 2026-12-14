@@ -50,6 +50,10 @@ func TestKubernetes(t *testing.T) {
 	has("the backups", read("env/50-backups.yaml"), "name: backups-bucket", "--object-lock-enabled-for-bucket", "kind: ScheduledBackup",
 		"name: vault-snapshot", "name: logical-export", "- export", "- --tenant", "- default", "logical/$t/$d.ndjson")
 	has("RustFS", read("env/20-s3.yaml"), "rustfs/rustfs:1.0.7", "key: s3-secret-key")
+	// The S3's name resolves before the backups' bucket is made (wave -1).
+	if s3 := read("env/20-s3.yaml"); strings.Count(s3, `sync-wave: "-2"`) != 2 {
+		t.Errorf("the S3 and its Service not first:\n%s", s3)
+	}
 	engine := read("env/40-engine.yaml")
 	has("the engine", engine,
 		"argocd.argoproj.io/hook: Sync", "- migrate",

@@ -146,8 +146,8 @@ func Kubernetes(e *env.Environment, out string, g GitOps) ([]string, error) {
 	meta := func(name string, wave int) map[string]any {
 		return map[string]any{"name": name, "namespace": ns, "annotations": map[string]any{"argocd.argoproj.io/sync-wave": strconv.Itoa(wave)}}
 	}
-	alias := func(name string, port int, selector map[string]any) map[string]any {
-		return map[string]any{"apiVersion": "v1", "kind": "Service", "metadata": meta(name, 0),
+	alias := func(name string, port int, selector map[string]any, wave ...int) map[string]any {
+		return map[string]any{"apiVersion": "v1", "kind": "Service", "metadata": meta(name, append(wave, 0)[0]),
 			"spec": map[string]any{"selector": selector, "ports": []any{map[string]any{"name": name, "port": port, "targetPort": port}}}}
 	}
 	s3Here := e.Dependencies["s3"] != nil && e.Dependencies["s3"].Placement == env.Kubernetes
@@ -207,7 +207,7 @@ func Kubernetes(e *env.Environment, out string, g GitOps) ([]string, error) {
 						"volumeMounts": []any{map[string]any{"name": "data", "mountPath": "/data"}}}}}},
 				"volumeClaimTemplates": []any{map[string]any{"metadata": map[string]any{"name": "data"},
 					"spec": map[string]any{"accessModes": []any{"ReadWriteOnce"}, "resources": map[string]any{"requests": map[string]any{"storage": "2Gi"}}}}}}}
-		if err := write("env/20-s3.yaml", sts, alias("s3", Ports["s3"], map[string]any{"app": "s3"})); err != nil {
+		if err := write("env/20-s3.yaml", sts, alias("s3", Ports["s3"], map[string]any{"app": "s3"}, -2)); err != nil {
 			return nil, err
 		}
 	}
