@@ -80,6 +80,8 @@
       KC_HTTP_ENABLED=true
       KC_HTTP_PORT=8180
       KC_HEALTH_ENABLED=true
+      # Its management (health) not on 9000: the S3's port on a shared host.
+      KC_HTTP_MANAGEMENT_PORT=9180
       JAVA_OPTS_KC_HEAP=-Xms256m -Xmx512m
     mode: "0600"
   become: true
@@ -129,7 +131,7 @@
 
 - name: Ready
   ansible.builtin.uri:
-    url: "http://{{ reasonr_address }}:9000/health/ready"
+    url: "http://{{ reasonr_address }}:9180/health/ready"
   register: keycloak_up
   until: keycloak_up.status == 200
   retries: 120

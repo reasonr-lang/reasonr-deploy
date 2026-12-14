@@ -2,4 +2,4 @@
 # Restores the environment's backups beside it (plan 0042 §8), by its way:
 # a Compose project, or Linux services' transient units.
 - name: The restore by the way
-  ansible.builtin.include_tasks: "{{ 'systemd' if reasonr_engine.mode == 'systemd' else 'compose' }}.yml"
+  ansible.builtin.include_tasks: "{{ reasonr_engine.mode | default('compose') }}.yml"
