@@ -91,5 +91,9 @@ deploy render -o "$gitops/$path" --repo "${GITOPS_REPO:-$GITOPS_URL}" --path "$p
 publish "Deploy $name: $image"
 if kube; then
   kubectl apply -f "$gitops/$path/argocd/root.yaml" >/dev/null
+  # Argo CD reads the repository now rather than at its next poll.
+  for a in root environment; do
+    kubectl -n argocd annotate application "$name-$a" argocd.argoproj.io/refresh=normal --overwrite >/dev/null 2>&1 || true
+  done
 fi
 echo "deploy: $name runs $image"
