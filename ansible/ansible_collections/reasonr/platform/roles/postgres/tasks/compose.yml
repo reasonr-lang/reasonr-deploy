@@ -23,6 +23,35 @@
     mode: "0644"
   become: true
 
+- name: The backups' image's build context (plan 0042 §8)
+  when: reasonr_s3 is defined
+  block:
+    - name: Its directory
+      ansible.builtin.file:
+        path: /opt/reasonr/postgres/image
+        state: directory
+        mode: "0755"
+      become: true
+    - name: Its Dockerfile
+      ansible.builtin.template:
+        src: Dockerfile.j2
+        dest: /opt/reasonr/postgres/image/Dockerfile
+        mode: "0644"
+      become: true
+    - name: Its scripts
+      ansible.builtin.copy:
+        src: "{{ item }}"
+        dest: /opt/reasonr/postgres/image/
+        mode: "0644"
+      loop: [bucket.py, upload.py]
+      become: true
+    - name: PostgreSQL with Barman Cloud
+      community.docker.docker_image_build:
+        name: reasonr-postgres
+        tag: "{{ reasonr_postgres.version }}"
+        path: /opt/reasonr/postgres/image
+      become: true
+
 - name: The postgres's Compose project
   ansible.builtin.template:
     src: compose.yaml.j2

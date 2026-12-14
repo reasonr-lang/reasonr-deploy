@@ -1,0 +1,8 @@
+# {{ ansible_managed }}
+[Unit]
+Description=ReasonR backup: {{ item.0.name }}
+After=docker.service
+
+[Service]
+Type=oneshot
+ExecStart=/opt/reasonr/backup/{{ item.0.name }}.sh

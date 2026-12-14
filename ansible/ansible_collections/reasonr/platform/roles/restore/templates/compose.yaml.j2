@@ -1,0 +1,30 @@
+# {{ ansible_managed }}
+# The environment restored beside it (plan 0042 §8): its PostgreSQL
+# recovered from the backups, its engine on the same image, model and
+# configuration, reached at {{ reasonr_restore.port }}.
+name: {{ restore_project }}
+services:
+  postgres:
+    image: reasonr-postgres:{{ reasonr_postgres.version }}
+    environment:
+      POSTGRES_USER: reasonr
+      POSTGRES_PASSWORD: "{{ reasonr_secrets['postgres-password'] }}"
+      AWS_ACCESS_KEY_ID: "{{ reasonr_secrets['s3-access-key'] }}"
+      AWS_SECRET_ACCESS_KEY: "{{ reasonr_secrets['s3-secret-key'] }}"
+      AWS_DEFAULT_REGION: us-east-1
+    extra_hosts: {{ reasonr_extra_hosts | default([]) | reject('match', '^postgres:') | list | to_json }}
+    volumes: ["pg:/var/lib/postgresql"]
+    healthcheck: {test: ["CMD", "pg_isready", "-U", "reasonr"], interval: 2s, retries: 300}
+  engine:
+    image: {{ reasonr_artifact.image }}
+    depends_on: {postgres: {condition: service_healthy}}
+    # The restored PostgreSQL by its name here; the rest the environment's.
+    extra_hosts: {{ reasonr_extra_hosts | default([]) | reject('match', '^postgres:') | list | to_json }}
+    command: ["serve", "--model", "/model", "--config", "/etc/reasonr/engine.yaml"]
+{% set modules = [] %}
+{% for m in reasonr_modules | default([]) %}{% set _ = modules.append(m.path + '=/modules/' + loop.index0 | string) %}{% endfor %}
+    environment: {{ reasonr_engine.env | default({}) | combine({'REASONR_MODULES': modules | join(';')}) | to_json }}
+    volumes: ["/opt/reasonr/engine/engine.yaml:/etc/reasonr/engine.yaml:ro", "/opt/reasonr/engine/model:/model:ro", "/opt/reasonr/engine/modules:/modules:ro"]
+    ports: ["{{ reasonr_restore.port }}:8080"]
+volumes:
+  pg: {}

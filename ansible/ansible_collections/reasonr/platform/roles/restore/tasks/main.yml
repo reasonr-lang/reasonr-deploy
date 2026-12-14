@@ -1,0 +1,142 @@
+---
+# Restores the environment's backups into the Compose project
+# reasonr-<into> beside it, on the PostgreSQL's first host (plan 0042 §8),
+# keeping the three rules: PostgreSQL to the one point (its base backup
+# before it and its WAL from the bucket), the forget journal replayed from
+# the environment's own, at its latest point, before the engine starts, and
+# no point older than the backups (reasonr-deploy's plan refuses it). A
+# drill also restores Vault's latest snapshot into a scratch Vault and reads
+# the KMS's key from it, measures the time to recover, and deletes it all.
+- name: The start
+  ansible.builtin.set_fact:
+    restore_started: "{{ now(utc=true).timestamp() | int }}"
+    restore_dir: "/opt/reasonr/{{ reasonr_restore.into }}"
+    restore_project: "reasonr-{{ reasonr_restore.into }}"
+    restore_pgdata: "/var/lib/postgresql/{{ reasonr_postgres.version }}/docker"
+    # The environment's PostgreSQL: the journal is read there.
+    restore_origin: "{{ (reasonr_extra_hosts | select('match', '^postgres:') | first).split(':')[1] }}:5432"
+
+- name: The project's directory
+  ansible.builtin.file:
+    path: "{{ restore_dir }}"
+    state: directory
+    mode: "0750"
+  become: true
+
+- name: Nothing restored there yet
+  ansible.builtin.command: docker compose -p {{ restore_project }} down -v
+  args:
+    chdir: "{{ restore_dir }}"
+  failed_when: false
+  changed_when: false
+  become: true
+
+- name: PostgreSQL's base backup before the point, its WAL to the point
+  ansible.builtin.command: >-
+    docker run --rm --env-file /opt/reasonr/backup/s3.env
+    {% for h in reasonr_extra_hosts | default([]) %}--add-host {{ h }} {% endfor %}
+    -v {{ restore_project }}_pg:/var/lib/postgresql -e TO={{ reasonr_restore.to | quote }}
+    reasonr-postgres:{{ reasonr_postgres.version }} sh -c '
+      set -e
+      d={{ restore_pgdata }}
+      mkdir -p "$d"
+      id=$(barman-cloud-backup-list --endpoint-url "$S3_ENDPOINT" --format json s3://backups/postgres postgres | python3 -c "
+    import json, os, sys
+    from datetime import datetime, timezone
+    to = os.environ[\"TO\"]
+    to = datetime.fromisoformat(to.replace(\"Z\", \"+00:00\")) if to else None
+    done = [b for b in json.load(sys.stdin)[\"backups_list\"] if b[\"status\"] == \"DONE\"]
+    done = [b for b in done if to is None or datetime.strptime(b[\"end_time\"], \"%a %b %d %H:%M:%S %Y\").replace(tzinfo=timezone.utc) <= to]
+    print(done[-1][\"backup_id\"] if done else \"\")")
+      [ -n "$id" ] || { echo "no base backup before the point"; exit 1; }
+      barman-cloud-restore --endpoint-url "$S3_ENDPOINT" s3://backups/postgres postgres "$id" "$d"
+      {
+        echo "restore_command = '"'"'barman-cloud-wal-restore --endpoint-url $S3_ENDPOINT s3://backups/postgres postgres %f %p'"'"'"
+        echo "recovery_target_action = '"'"'promote'"'"'"
+        [ -z "$TO" ] || echo "recovery_target_time = '"'"'$TO'"'"'"
+        echo "archive_mode = off"
+      } >> "$d/postgresql.auto.conf"
+      touch "$d/recovery.signal"
+      chown -R postgres:postgres /var/lib/postgresql
+      chmod 700 "$d"
+      echo "restored $id"'
+  register: restore_base
+  become: true
+
+- name: The project
+  ansible.builtin.template:
+    src: compose.yaml.j2
+    dest: "{{ restore_dir }}/compose.yaml"
+    mode: "0640"
+  become: true
+
+- name: PostgreSQL recovering to the point
+  ansible.builtin.command: docker compose -p {{ restore_project }} up -d --wait postgres
+  args:
+    chdir: "{{ restore_dir }}"
+  become: true
+
+- name: Recovered, promoted
+  ansible.builtin.command: docker compose -p {{ restore_project }} exec -T postgres psql -U reasonr -tAc "select pg_is_in_recovery()"
+  args:
+    chdir: "{{ restore_dir }}"
+  register: in_recovery
+  until: in_recovery.stdout == "f"
+  retries: 120
+  delay: 5
+  changed_when: false
+  become: true
+
+- name: The engine's migration
+  ansible.builtin.command: >-
+    docker compose -p {{ restore_project }} run --rm engine migrate --model /model --config /etc/reasonr/engine.yaml
+  args:
+    chdir: "{{ restore_dir }}"
+  become: true
+
+- name: The forget journal replayed from the environment's own, before any traffic
+  ansible.builtin.command: >-
+    docker compose -p {{ restore_project }} run --rm -e {{ reasonr_restore.journal_env }}={{ restore_journal_dsn | quote }}
+    engine sensitive replay --since {{ reasonr_restore.since }} --model /model --config /etc/reasonr/engine.yaml
+  args:
+    chdir: "{{ restore_dir }}"
+  vars:
+    restore_journal_dsn: "{{ reasonr_engine.env[reasonr_restore.journal_env] | replace(reasonr_connections['postgres'], restore_origin) }}"
+  register: replay
+  become: true
+
+- name: Every tenant verified
+  ansible.builtin.command: >-
+    docker compose -p {{ restore_project }} run --rm engine verify --tenant {{ item }} --model /model --config /etc/reasonr/engine.yaml
+  args:
+    chdir: "{{ restore_dir }}"
+  loop: "{{ reasonr_restore.tenants }}"
+  register: verify
+  become: true
+
+- name: The engine up
+  ansible.builtin.command: docker compose -p {{ restore_project }} up -d engine
+  args:
+    chdir: "{{ restore_dir }}"
+  become: true
+
+- name: Ready
+  ansible.builtin.uri:
+    url: "http://{{ reasonr_address }}:{{ reasonr_restore.port }}/readyz"
+  register: ready
+  until: ready.status == 200
+  retries: 90
+  delay: 2
+
+- name: The time to recover
+  ansible.builtin.debug:
+    msg: >-
+      restored {{ restore_base.stdout_lines | last }} into {{ restore_project }}
+      {{ 'to ' ~ reasonr_restore.to if reasonr_restore.to else 'to the latest point' }};
+      replay: {{ replay.stderr_lines | select('search', 'forget') | list | last | default('') }};
+      verify: {{ verify.results | map(attribute='stdout') | join('; ') }};
+      RTO={{ now(utc=true).timestamp() | int - restore_started | int }}s
+
+- name: The drill's Vault check and its end
+  when: reasonr_restore.drill
+  ansible.builtin.include_tasks: drill.yml

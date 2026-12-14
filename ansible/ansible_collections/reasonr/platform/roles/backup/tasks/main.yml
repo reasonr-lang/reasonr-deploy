@@ -1,0 +1,138 @@
+---
+# The backups of an environment in Compose or Linux services (plan 0042 §8)
+# on the hosts of its parts, to its S3's bucket backups: PostgreSQL's base
+# backup daily (its WAL archives itself, so any point of 30 days), Vault's
+# raft snapshot daily, every tenant's export (reasonrd export) daily. Each
+# is a systemd timer on the host; its output is in the journal.
+- name: The backups' directory
+  ansible.builtin.file:
+    path: /opt/reasonr/backup/out
+    state: directory
+    mode: "0700"
+  become: true
+
+- name: The S3's access, the host's alone
+  ansible.builtin.copy:
+    dest: /opt/reasonr/backup/s3.env
+    content: |
+      AWS_ACCESS_KEY_ID={{ reasonr_secrets['s3-access-key'] }}
+      AWS_SECRET_ACCESS_KEY={{ reasonr_secrets['s3-secret-key'] }}
+      AWS_DEFAULT_REGION=us-east-1
+      S3_ENDPOINT=http://{{ reasonr_connections['s3'] }}
+      BUCKET=backups
+    mode: "0600"
+  become: true
+
+- name: The backups' image where PostgreSQL does not build it
+  when: "'reasonr_postgres' not in group_names"
+  block:
+    - name: Its context
+      ansible.builtin.copy:
+        src: "{{ role_path }}/../postgres/files/"
+        dest: /opt/reasonr/backup/image/
+        mode: "0644"
+      become: true
+    - name: Its Dockerfile
+      ansible.builtin.template:
+        src: "{{ role_path }}/../postgres/templates/Dockerfile.j2"
+        dest: /opt/reasonr/backup/image/Dockerfile
+        mode: "0644"
+      become: true
+    - name: Built
+      community.docker.docker_image_build:
+        name: reasonr-postgres
+        tag: "{{ reasonr_postgres.version }}"
+        path: /opt/reasonr/backup/image
+      become: true
+
+- name: The bucket, versioned and locked
+  ansible.builtin.command: >-
+    docker run --rm --env-file /opt/reasonr/backup/s3.env
+    {% for h in reasonr_extra_hosts | default([]) %}--add-host {{ h }} {% endfor %}
+    reasonr-postgres:{{ reasonr_postgres.version }} python3 /backup/bucket.py
+  run_once: true
+  register: bucket
+  changed_when: false
+  become: true
+
+- name: Vault's snapshots' token
+  when: "'reasonr_vault' in group_names"
+  block:
+    - name: Its file
+      ansible.builtin.stat:
+        path: /opt/reasonr/vault/snapshot-token
+      register: snapshot_token
+      become: true
+    - name: The keys on the controller
+      ansible.builtin.set_fact:
+        vault_keys_data: "{{ lookup('ansible.builtin.file', playbook_dir + '/vault-keys.json') | from_json }}"
+      when: not snapshot_token.stat.exists
+    - name: The snapshots' policy
+      when: not snapshot_token.stat.exists
+      ansible.builtin.uri:
+        url: "http://{{ reasonr_address }}:8200/v1/sys/policies/acl/reasonr-snapshot"
+        method: PUT
+        headers: {X-Vault-Token: "{{ vault_keys_data.root_token }}"}
+        body_format: json
+        body: {policy: 'path "sys/storage/raft/snapshot" { capabilities = ["read"] }'}
+        status_code: [204]
+    - name: Made
+      when: not snapshot_token.stat.exists
+      ansible.builtin.uri:
+        url: "http://{{ reasonr_address }}:8200/v1/auth/token/create-orphan"
+        method: POST
+        headers: {X-Vault-Token: "{{ vault_keys_data.root_token }}"}
+        body_format: json
+        body: {policies: [reasonr-snapshot], period: 768h, display_name: reasonr-snapshot}
+      register: made_snapshot_token
+    - name: Kept on the host
+      when: not snapshot_token.stat.exists
+      ansible.builtin.copy:
+        dest: /opt/reasonr/vault/snapshot-token
+        content: "{{ made_snapshot_token.json.auth.client_token }}"
+        mode: "0600"
+      become: true
+
+- name: The backups' scripts
+  ansible.builtin.template:
+    src: "{{ item.name }}.sh.j2"
+    dest: "/opt/reasonr/backup/{{ item.name }}.sh"
+    mode: "0700"
+  loop: "{{ reasonr_backups }}"
+  when: item.group in group_names and (not item.first | default(false) or inventory_hostname == groups[item.group][0])
+  become: true
+
+- name: The backups' units
+  ansible.builtin.template:
+    src: "unit.{{ item.1 }}.j2"
+    dest: "/etc/systemd/system/reasonr-backup-{{ item.0.name }}.{{ item.1 }}"
+    mode: "0644"
+  loop: "{{ reasonr_backups | product(['service', 'timer']) | list }}"
+  when: item.0.group in group_names and (not item.0.first | default(false) or inventory_hostname == groups[item.0.group][0])
+  become: true
+
+- name: The timers on
+  ansible.builtin.systemd_service:
+    name: "reasonr-backup-{{ item.name }}.timer"
+    enabled: true
+    state: started
+    daemon_reload: true
+  loop: "{{ reasonr_backups }}"
+  when: item.group in group_names and (not item.first | default(false) or inventory_hostname == groups[item.group][0])
+  become: true
+
+- name: PostgreSQL's first base backup, so its point-in-time recovery starts now
+  ansible.builtin.command: systemctl start reasonr-backup-postgres.service
+  args:
+    creates: /opt/reasonr/backup/postgres.first
+  when: "'reasonr_postgres' in group_names and inventory_hostname == groups['reasonr_postgres'][0]"
+  become: true
+
+- name: Its mark
+  ansible.builtin.file:
+    path: /opt/reasonr/backup/postgres.first
+    state: touch
+    modification_time: preserve
+    access_time: preserve
+  when: "'reasonr_postgres' in group_names and inventory_hostname == groups['reasonr_postgres'][0]"
+  become: true

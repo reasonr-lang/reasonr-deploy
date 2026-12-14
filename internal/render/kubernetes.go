@@ -156,8 +156,9 @@ func Kubernetes(e *env.Environment, out string, g GitOps) ([]string, error) {
 		spec := map[string]any{
 			"instances": 1,
 			// CloudNativePG's image of the major version (from 19 only the
-			// suffixed tags: the standard image on Debian trixie).
-			"imageName": "ghcr.io/cloudnative-pg/postgresql:" + d.Version + "-standard-trixie",
+			// suffixed tags): the system one, on Debian trixie, has Barman
+			// Cloud, which its backups and its recovery run.
+			"imageName": "ghcr.io/cloudnative-pg/postgresql:" + d.Version + "-system-trixie",
 			"storage":   map[string]any{"size": "2Gi"},
 			"bootstrap": map[string]any{"initdb": map[string]any{"database": "reasonr", "owner": "reasonr",
 				"secret": map[string]any{"name": "postgres-reasonr"},

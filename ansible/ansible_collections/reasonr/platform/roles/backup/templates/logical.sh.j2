@@ -1,0 +1,18 @@
+#!/bin/sh
+# {{ ansible_managed }}
+# Every tenant's export (reasonrd export, the canonical NDJSON) to the
+# bucket, kept a year.
+set -eu
+d=$(date -u +%Y-%m-%dT%H%M%SZ)
+out=/opt/reasonr/backup/out/logical
+mkdir -p "$out"
+{% set service = 'engine-' ~ (reasonr_engine.roles.keys() | list | first | replace(',', '-')) %}
+for t in {{ (reasonr_tenants | default({'default': {}})).keys() | list | join(' ') }}; do
+  docker compose -f /opt/reasonr/engine/compose.yaml run --rm --no-deps -v "$out:/backup" {{ service }} \
+    export --model /model --config /etc/reasonr/engine.yaml --tenant "$t" --out "/backup/$t.ndjson"
+  mv "$out/$t.ndjson" "$out/$d.ndjson"
+  docker run --rm --env-file /opt/reasonr/backup/s3.env -v "$out:/out" \
+    {% for h in reasonr_extra_hosts | default([]) %}--add-host {{ h }} {% endfor %} \
+    reasonr-postgres:{{ reasonr_postgres.version }} python3 /backup/upload.py "logical/$t" "/out/$d.ndjson"
+  rm -f "$out/$d.ndjson"
+done

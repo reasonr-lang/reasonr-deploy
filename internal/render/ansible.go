@@ -406,7 +406,8 @@ func Ansible(e *env.Environment, out string) ([]string, error) {
 
 	// The playbook: Docker where a part runs in Compose, the dependencies,
 	// then Keycloak's realm and the engine, one host at a time.
-	order := []string{"postgres", "mongodb", "kafka", "vault", "s3", "keycloak"}
+	// The S3 first: PostgreSQL archives its WAL there from its start.
+	order := []string{"s3", "postgres", "mongodb", "kafka", "vault", "keycloak"}
 	var plays []map[string]any
 	if e.Deploy == env.Compose {
 		plays = append(plays, map[string]any{
@@ -430,6 +431,16 @@ func Ansible(e *env.Environment, out string) ([]string, error) {
 		"serial": 1,
 		"roles":  []string{"reasonr.platform.engine"},
 	})
+	// The backups (plan 0042 §8), where the environment has its S3.
+	if _, ok := groups["s3"]; ok {
+		if _, ok := groups["postgres"]; ok {
+			plays = append(plays, map[string]any{
+				"name":  "the backups",
+				"hosts": "reasonr_postgres:reasonr_vault:reasonr_engine",
+				"roles": []string{"reasonr.platform.backup"},
+			})
+		}
+	}
 	if err := write("site.yml", plays, head); err != nil {
 		return nil, err
 	}

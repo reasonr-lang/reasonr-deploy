@@ -45,7 +45,7 @@ func TestKubernetes(t *testing.T) {
 	has("Vault's keeper", read("env/05-vault.yaml"), "kind: Deployment", "name: vault-keeper", "key: vault-token", "value: acme", "- secrets")
 	has("Keycloak", read("env/30-keycloak.yaml"), "kind: Keycloak", "startOptimized: false")
 	has("the environment's app", read("apps/03-staging-k8s-environment.yaml"), "path: staging/env", "namespace: reasonr-staging-k8s")
-	has("PostgreSQL", read("env/10-postgres.yaml"), "kind: Cluster", "postgresql:19-standard-trixie", "name: postgres-reasonr", "cnpg.io/instanceRole: primary",
+	has("PostgreSQL", read("env/10-postgres.yaml"), "kind: Cluster", "postgresql:19-system-trixie", "name: postgres-reasonr", "cnpg.io/instanceRole: primary",
 		"destinationPath: s3://backups/postgres", "retentionPolicy: 30d", "initdb:")
 	has("the backups", read("env/50-backups.yaml"), "name: backups-bucket", "--object-lock-enabled-for-bucket", "kind: ScheduledBackup",
 		"name: vault-snapshot", "name: logical-export", "- export", "- --tenant", "- default", "logical/$t/$d.ndjson")

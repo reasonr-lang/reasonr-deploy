@@ -1,0 +1,51 @@
+---
+# The drill's end: Vault's latest snapshot restored into a scratch Vault,
+# unsealed with the environment's keys, its KMS key read; then everything
+# made deleted.
+- name: The keys on the controller
+  ansible.builtin.set_fact:
+    vault_keys_data: "{{ lookup('ansible.builtin.file', playbook_dir + '/vault-keys.json') | from_json }}"
+
+- name: Vault's latest snapshot into a scratch Vault
+  ansible.builtin.command: >-
+    sh -c '
+      set -e
+      key=$(docker run --rm --env-file /opt/reasonr/backup/s3.env
+        {% for h in reasonr_extra_hosts | default([]) %}--add-host {{ h }} {% endfor %}
+        reasonr-postgres:{{ reasonr_postgres.version }} python3 /backup/upload.py latest vault)
+      [ -n "$key" ] || { echo "no snapshot"; exit 1; }
+      docker run --rm --env-file /opt/reasonr/backup/s3.env -v {{ restore_dir }}:/out
+        {% for h in reasonr_extra_hosts | default([]) %}--add-host {{ h }} {% endfor %}
+        reasonr-postgres:{{ reasonr_postgres.version }} python3 /backup/upload.py get "$key" /out/vault.snap
+      docker rm -f {{ restore_project }}-vault >/dev/null 2>&1 || true
+      docker run -d --name {{ restore_project }}-vault -p 18200:8200 --cap-add IPC_LOCK
+        -e VAULT_LOCAL_CONFIG={{ ({"storage": {"raft": {"path": "/vault/file", "node_id": "drill"}}, "listener": [{"tcp": {"address": "0.0.0.0:8200", "tls_disable": true}}], "api_addr": "http://127.0.0.1:8200", "cluster_addr": "http://127.0.0.1:8201", "disable_mlock": true}) | to_json | quote }}
+        hashicorp/vault:{{ reasonr_vault.version }} server >/dev/null
+      V=http://127.0.0.1:18200
+      until curl -fsS "$V/v1/sys/seal-status" >/dev/null 2>&1; do sleep 1; done
+      init=$(curl -fsS -X PUT "$V/v1/sys/init" -d "{\"secret_shares\":1,\"secret_threshold\":1}")
+      k=$(echo "$init" | python3 -c "import json,sys; print(json.load(sys.stdin)[\"keys_base64\"][0])")
+      r=$(echo "$init" | python3 -c "import json,sys; print(json.load(sys.stdin)[\"root_token\"])")
+      curl -fsS -X PUT "$V/v1/sys/unseal" -d "{\"key\":\"$k\"}" >/dev/null
+      until curl -fsS -H "X-Vault-Token: $r" "$V/v1/sys/leader" | grep -q "\"is_self\":true"; do sleep 1; done
+      curl -fsS -H "X-Vault-Token: $r" -X POST --data-binary @{{ restore_dir }}/vault.snap "$V/v1/sys/storage/raft/snapshot-force"
+      sleep 2
+      curl -fsS -X PUT "$V/v1/sys/unseal" -d "{\"key\":\"{{ vault_keys_data['keys'][0] }}\"}" >/dev/null
+      until curl -fsS -H "X-Vault-Token: {{ vault_keys_data.root_token }}" "$V/v1/transit/keys/{{ reasonr_vault.key | default('reasonr') }}" >/dev/null 2>&1; do sleep 1; done
+      echo "vault: $key restored, the KMS key {{ reasonr_vault.key | default('reasonr') }} read"'
+  register: vault_drill
+  become: true
+
+- name: Vault's check
+  ansible.builtin.debug:
+    msg: "{{ vault_drill.stdout_lines | last }}"
+
+- name: The drill's environment deleted
+  ansible.builtin.shell: >-
+    docker rm -f {{ restore_project }}-vault;
+    docker compose -p {{ restore_project }} down -v;
+    rm -rf {{ restore_dir }}
+  args:
+    chdir: /opt/reasonr
+  changed_when: true
+  become: true

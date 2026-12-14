@@ -1,0 +1,13 @@
+---
+# reasonr-deploy restore renders these (internal/restore's plan): the
+# project made beside the environment, the point (RFC 3339; "" — the
+# latest), the forget journal's replay, the tenants verified; drill: the
+# project checked, then deleted.
+reasonr_restore:
+  into: restore
+  to: ""
+  since: ""
+  journal_env: REASONR_AUDIT_DSN
+  tenants: [default]
+  drill: false
+  port: 18080
