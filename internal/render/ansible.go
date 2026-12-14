@@ -296,7 +296,7 @@ func Ansible(e *env.Environment, out string) ([]string, error) {
 	for _, h := range hostNames {
 		host := e.Inventory.Hosts[h]
 		v := map[string]any{"ansible_host": host.Address, "reasonr_address": host.Address}
-		if e.Deploy == env.Systemd {
+		if e.Deploy == env.Systemd || hostedOnly {
 			// The address the parts listen at (autobase's too): the
 			// inventory's, not the first private one a host has.
 			v["bind_address"] = host.Address
