@@ -494,9 +494,9 @@ func Ansible(e *env.Environment, out string) ([]string, error) {
 			"tasks": []any{
 				map[string]any{"name": "Patroni's state", "ansible.builtin.uri": map[string]any{
 					"url": "http://{{ bind_address }}:8008/patroni", "validate_certs": false}, "register": "patroni_state", "failed_when": false, "check_mode": false},
-				map[string]any{"name": "Its major, on every member", "ansible.builtin.set_fact": map[string]any{
+				map[string]any{"name": "Its major, on every member and etcd's", "ansible.builtin.set_fact": map[string]any{
 					"reasonr_pg_running": "{{ ((patroni_state.json.server_version | int) // 10000) | string if patroni_state.status | default(0) == 200 else '' }}"},
-					"delegate_to": "{{ item }}", "delegate_facts": true, "loop": "{{ groups['postgres_cluster'] }}"},
+					"delegate_to": "{{ item }}", "delegate_facts": true, "loop": "{{ groups['postgres_cluster'] | union(groups['etcd_cluster']) }}"},
 			},
 		})
 		plays = append(plays, map[string]any{
@@ -504,7 +504,11 @@ func Ansible(e *env.Environment, out string) ([]string, error) {
 			"when":            fmt.Sprintf("reasonr_pg_running | default('') != '' and reasonr_pg_running | int < %s", v),
 			"vars":            map[string]any{"pg_old_version": "{{ reasonr_pg_running }}", "pg_new_version": v},
 		})
-		plays = append(plays, map[string]any{"import_playbook": "vitabaks.autobase.deploy_pgcluster"})
+		// A cluster is made once; then autobase's configuration play takes
+		// the description's changes (its making refuses a data directory).
+		plays = append(plays,
+			map[string]any{"import_playbook": "vitabaks.autobase.deploy_pgcluster", "when": "reasonr_pg_running | default('') == ''"},
+			map[string]any{"import_playbook": "vitabaks.autobase.config_pgcluster", "when": "reasonr_pg_running | default('') != ''"})
 	}
 	if e.Deploy == env.Compose {
 		plays = append(plays, map[string]any{
