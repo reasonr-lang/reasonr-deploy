@@ -446,3 +446,25 @@ func Ansible(e *env.Environment, out string) ([]string, error) {
 	}
 	return files, nil
 }
+
+// AnsibleRestore writes restore.yml into out (beside site.yml): the role
+// restore on the PostgreSQL's first host with the restore's plan (plan 0042
+// §8) — the project into beside the environment, the point to, the
+// journal's replay from since through journalEnv, the tenants verified;
+// drill deletes it after its checks.
+func AnsibleRestore(out, into, to, since, journalEnv string, tenants []string, drill bool) (string, error) {
+	plays := []map[string]any{{
+		"name":  "the environment restored beside it",
+		"hosts": "reasonr_postgres[0]",
+		"roles": []string{"reasonr.platform.restore"},
+		"vars": map[string]any{"reasonr_restore": map[string]any{
+			"into": into, "to": to, "since": since, "journal_env": journalEnv, "tenants": tenants, "drill": drill, "port": 18080,
+		}},
+	}}
+	data, err := yaml.Marshal(plays)
+	if err != nil {
+		return "", err
+	}
+	file := filepath.Join(out, "restore.yml")
+	return file, os.WriteFile(file, append([]byte("# Rendered by reasonr-deploy restore: do not edit.\n"), data...), 0o644)
+}

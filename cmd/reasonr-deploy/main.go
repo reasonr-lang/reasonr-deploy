@@ -307,16 +307,37 @@ func restoreCmd(name string, args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stderr, "reasonr-deploy: %v\n", err)
 		return 2
 	}
-	if e.Deploy != env.Kubernetes {
-		fmt.Fprintf(stderr, "reasonr-deploy: %s of an environment deployed by %s: the collection's playbook restore.yml\n", name, e.Deploy)
-		return 2
-	}
 	p, err := restore.Make(e, *to, time.Now().UTC())
 	if err != nil {
 		fmt.Fprintf(stderr, "reasonr-deploy: %s: %v\n", name, err)
 		return 1
 	}
 	fmt.Fprintf(stdout, "%s %s %s\n", name, e.Name, p)
+	if name == "drill" {
+		*into = "drill"
+	}
+	if e.Deploy != env.Kubernetes {
+		// Compose and Linux services: the collection's role restore, after
+		// the environment is rendered (its inventory and variables).
+		out := filepath.Join(*root, ".deploy", e.Name)
+		if _, err := render.Ansible(e, out); err != nil {
+			fmt.Fprintf(stderr, "reasonr-deploy: %v\n", err)
+			return 1
+		}
+		book, err := render.AnsibleRestore(out, *into, *to, p.Since.Format(time.RFC3339), p.JournalEnv, p.Tenants, name == "drill")
+		if err != nil {
+			fmt.Fprintf(stderr, "reasonr-deploy: %v\n", err)
+			return 1
+		}
+		cmd := exec.Command("ansible-playbook", "-i", filepath.Join(out, "inventory.yml"), book)
+		cmd.Stdout, cmd.Stderr = stdout, stderr
+		cmd.Env = append(os.Environ(), "ANSIBLE_HOST_KEY_CHECKING=False")
+		if err := cmd.Run(); err != nil {
+			fmt.Fprintf(stderr, "reasonr-deploy: %s: %v (ANSIBLE_COLLECTIONS_PATH names reasonr-deploy's ansible/)\n", name, err)
+			return 1
+		}
+		return 0
+	}
 	if os.Getenv("GITOPS_URL") == "" {
 		fmt.Fprintf(stderr, "reasonr-deploy: %s: set GITOPS_URL (and GITOPS_TOKEN): the GitOps repository Argo CD reads\n", name)
 		return 2
@@ -325,9 +346,6 @@ func restoreCmd(name string, args []string, stdout, stderr io.Writer) int {
 	if err != nil {
 		fmt.Fprintf(stderr, "reasonr-deploy: %v\n", err)
 		return 1
-	}
-	if name == "drill" {
-		*into = "drill"
 	}
 	cmd := exec.Command("bash", "-c", ci.Restore)
 	cmd.Dir, cmd.Stdout, cmd.Stderr = *root, stdout, stderr
