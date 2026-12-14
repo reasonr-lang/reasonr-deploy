@@ -189,9 +189,19 @@ func TestKubernetesHosted(t *testing.T) {
 		t.Fatal(err)
 	}
 	hosted, _ := os.ReadFile(filepath.Join(out, "env/01-hosted.yaml"))
-	for _, want := range []string{"name: postgres-2", "kind: EndpointSlice", "- 192.168.65.254", "port: 15432", "- 10.0.0.3", "kubernetes.io/service-name: postgres-3"} {
+	for _, want := range []string{"name: postgres-2", "targetPort: 15432"} {
 		if !strings.Contains(string(hosted), want) {
 			t.Errorf("no %q in the hosted parts:\n%s", want, hosted)
+		}
+	}
+	// Argo CD leaves EndpointSlices out: they are beside, out of env/.
+	if strings.Contains(string(hosted), "EndpointSlice") {
+		t.Errorf("an EndpointSlice in the GitOps tree:\n%s", hosted)
+	}
+	endpoints, _ := os.ReadFile(filepath.Join(out, "endpoints.yaml"))
+	for _, want := range []string{"kind: EndpointSlice", "- 192.168.65.254", "port: 15432", "- 10.0.0.3", "kubernetes.io/service-name: postgres-3"} {
+		if !strings.Contains(string(endpoints), want) {
+			t.Errorf("no %q in the hosts' endpoints:\n%s", want, endpoints)
 		}
 	}
 	engine, _ := os.ReadFile(filepath.Join(out, "env/40-engine.yaml"))

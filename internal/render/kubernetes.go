@@ -32,6 +32,11 @@ type GitOps struct {
 	// Hold keeps the engine's Deployments at no replicas: a restore holds
 	// the traffic until the forget journal is replayed (§8, rule 2).
 	Hold bool
+	// Endpoints is the file the parts on hosts' EndpointSlices go to:
+	// Argo CD leaves EndpointSlices out (its default resource.exclusions),
+	// so they are applied beside the GitOps repository (kubectl apply);
+	// "" — endpoints.yaml in the output, out of the Applications' paths.
+	Endpoints string
 }
 
 // Restore names the environment whose backups an environment is made from.
@@ -92,7 +97,10 @@ func Kubernetes(e *env.Environment, out string, g GitOps) ([]string, error) {
 			}
 			b.Write(data)
 		}
-		file := filepath.Join(out, name)
+		file := name
+		if !filepath.IsAbs(file) {
+			file = filepath.Join(out, name)
+		}
 		if err := os.MkdirAll(filepath.Dir(file), 0o755); err != nil {
 			return err
 		}
@@ -153,7 +161,7 @@ func Kubernetes(e *env.Environment, out string, g GitOps) ([]string, error) {
 	// The parts on hosts (Compose, Linux services: a combination like C2):
 	// a Service without a selector by the name the configuration reaches
 	// each by, its endpoint the host as the cluster reaches it.
-	var hosted []any
+	var hosted, endpoints []any
 	for _, name := range e.Names() {
 		d := e.Dependencies[name]
 		if (d.Placement != env.Systemd && d.Placement != env.Compose) || len(d.Hosts) == 0 || e.Inventory == nil {
@@ -170,10 +178,10 @@ func Kubernetes(e *env.Environment, out string, g GitOps) ([]string, error) {
 			}
 			hosted = append(hosted,
 				map[string]any{"apiVersion": "v1", "kind": "Service", "metadata": meta(svcName, -2),
-					"spec": map[string]any{"ports": []any{map[string]any{"name": name, "port": Ports[name], "targetPort": port}}}},
+					"spec": map[string]any{"ports": []any{map[string]any{"name": name, "port": Ports[name], "targetPort": port}}}})
+			endpoints = append(endpoints,
 				map[string]any{"apiVersion": "discovery.k8s.io/v1", "kind": "EndpointSlice", "addressType": "IPv4",
-					"metadata": map[string]any{"name": svcName, "namespace": ns, "labels": map[string]any{"kubernetes.io/service-name": svcName},
-						"annotations": map[string]any{"argocd.argoproj.io/sync-wave": "-2"}},
+					"metadata":  map[string]any{"name": svcName, "namespace": ns, "labels": map[string]any{"kubernetes.io/service-name": svcName}},
 					"endpoints": []any{map[string]any{"addresses": []any{addr}}},
 					"ports":     []any{map[string]any{"name": name, "port": port, "protocol": "TCP"}}})
 		}
@@ -186,6 +194,9 @@ func Kubernetes(e *env.Environment, out string, g GitOps) ([]string, error) {
 	}
 	if len(hosted) > 0 {
 		if err := write("env/01-hosted.yaml", hosted...); err != nil {
+			return nil, err
+		}
+		if err := write(cmpOr(g.Endpoints, "endpoints.yaml"), endpoints...); err != nil {
 			return nil, err
 		}
 	}

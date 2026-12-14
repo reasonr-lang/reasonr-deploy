@@ -14,6 +14,9 @@
 #                   namespace, its secrets applied, at previews/pr-12;
 #                   STOP=true removes it.
 #   IMAGE_TAG       the image's build suffix (default: the commit)
+# Its parts on hosts (C2), when it has them: the collection's playbook run
+# beside (.deploy/ENVIRONMENT-hosts), then their EndpointSlices applied
+# (Argo CD leaves EndpointSlices out).
 # Compose and Linux services: the environment rendered for Ansible and the
 # collection's playbook run (the hosts reachable by SSH).
 set -euo pipefail
@@ -88,6 +91,15 @@ fi
 rm -rf "${gitops:?}/$path"
 deploy render -o "$gitops/$path" --repo "${GITOPS_REPO:-$GITOPS_URL}" --path "$path" --image "$image" \
   ${PREVIEW:+--preview "$PREVIEW"} "$ENVIRONMENT" >/dev/null
+hosts=.deploy/$ENVIRONMENT-hosts
+if [ -z "${PREVIEW:-}" ] && [ -f "$hosts/site.yml" ]; then
+  ANSIBLE_COLLECTIONS_PATH="$REASONR_DEPLOY_DIR/ansible" ANSIBLE_HOST_KEY_CHECKING=False \
+    ansible-playbook -i "$hosts/inventory.yml" "$hosts/site.yml" </dev/null
+  if kube; then
+    kubectl create namespace "reasonr-$name" --dry-run=client -o yaml | kubectl apply -f - >/dev/null
+    kubectl apply -f "$hosts/endpoints.yaml" >/dev/null
+  fi
+fi
 publish "Deploy $name: $image"
 if kube; then
   kubectl apply -f "$gitops/$path/argocd/root.yaml" >/dev/null

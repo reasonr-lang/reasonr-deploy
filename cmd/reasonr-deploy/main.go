@@ -185,6 +185,11 @@ func renderCmd(args []string, stdout, stderr io.Writer) int {
 			p, _ = filepath.Rel(*root, *out)
 		}
 		g := render.GitOps{Repo: *repo, Revision: *revision, Path: p, Image: *image, Preview: *preview, Hold: *hold}
+		if hostsParts(e) {
+			// The hosts' addresses, beside the playbook (Argo CD leaves
+			// EndpointSlices out): kubectl apply -f after it.
+			g.Endpoints, _ = filepath.Abs(filepath.Join(*root, ".deploy", e.Name+"-hosts", "endpoints.yaml"))
+		}
 		if *restoreFrom != "" {
 			from, err := env.Load(*root, *restoreFrom)
 			if err != nil {
