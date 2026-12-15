@@ -1,0 +1,18 @@
+---
+# The proxy before a dependency's instances (compiler plan 0046): its
+# configuration in the dependency's project, taken without dropping a
+# connection. Vars: part, proxy (name, mode, port, check, check_port,
+# servers).
+- name: "The {{ part }}'s proxy's configuration"
+  ansible.builtin.template:
+    src: "{{ role_path }}/../balancer/templates/proxy.cfg.j2"
+    dest: /opt/reasonr/{{ part }}/haproxy.cfg
+    mode: "0644"
+  register: proxy_config
+  become: true
+
+- name: "The {{ part }}'s proxy takes it"
+  ansible.builtin.command: docker compose -f /opt/reasonr/{{ part }}/compose.yaml kill -s HUP proxy
+  when: proxy_config.changed
+  failed_when: false   # not running yet: it starts with it
+  become: true

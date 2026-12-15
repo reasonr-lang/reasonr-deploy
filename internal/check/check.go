@@ -140,6 +140,18 @@ func Environment(e *env.Environment, manifest string) []Problem {
 			if name == "postgres" && d.Placement == env.Systemd {
 				oneDistribution(e, d.Hosts, errf)
 			}
+			if d.Instances > 1 {
+				switch min, ok := env.MinInstances[name]; {
+				case d.Placement != env.Compose:
+					errf("dependencies.%s: instances are Compose's; on hosts each host runs one", name)
+				case !ok:
+					errf("dependencies.%s: no several instances of it in Compose yet", name)
+				case d.Instances < min:
+					errf("dependencies.%s: %d instances: at least %d", name, d.Instances, min)
+				case len(d.Hosts) != 1:
+					errf("dependencies.%s: several instances run on one host", name)
+				}
+			}
 			versions(name, d.Version, errf, warnf)
 		case env.Managed:
 			if d.Connection == "" {

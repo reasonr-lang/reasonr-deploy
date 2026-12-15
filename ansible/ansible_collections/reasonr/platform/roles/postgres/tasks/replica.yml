@@ -1,0 +1,16 @@
+---
+- name: "{{ member }} recreated if changed"
+  ansible.builtin.include_tasks: "{{ role_path }}/../balancer/tasks/instance.yml"
+  vars: {part: postgres, service: "{{ member }}"}
+
+- name: "{{ member }} streaming again"
+  when: instance_recreated is changed
+  ansible.builtin.shell: |
+    for i in $(seq 1 150); do
+      docker compose -f /opt/reasonr/postgres/compose.yaml exec -T {{ member }} /opt/patroni/bin/patronictl list -f json 2>/dev/null |
+        python3 -c 'import json, sys; sys.exit(0 if any(x["Member"] == "{{ member }}" and x["State"] == "streaming" for x in json.load(sys.stdin)) else 1)' && exit 0
+      sleep 2
+    done
+    exit 1
+  changed_when: false
+  become: true

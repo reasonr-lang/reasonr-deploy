@@ -1,0 +1,81 @@
+---
+# PostgreSQL in several instances under Patroni (compiler plan 0046): the
+# cluster made once, then updated without a stop — etcd a member at a
+# time, the replicas recreated, the leadership switched over to an
+# updated one, the former leader recreated last.
+- name: Patroni's configuration of each instance
+  ansible.builtin.template:
+    src: patroni.yml.j2
+    dest: /opt/reasonr/postgres/patroni-{{ i }}.yml
+    mode: "0644"   # read by the container's postgres
+  loop: "{{ range(1, reasonr_postgres.instances + 1) | list }}"
+  loop_control: {loop_var: i}
+  become: true
+
+- name: The databases made when the cluster is made
+  ansible.builtin.copy:
+    dest: /opt/reasonr/postgres/init/post-bootstrap.sh
+    content: |
+      #!/bin/sh
+      # Patroni's post_bootstrap: the databases, on the new leader ($1 its URL).
+      set -e
+      {% for db in ['reasonr'] + (reasonr_postgres.databases | default(['audit', 'keycloak'])) %}
+      psql "$1" -c "CREATE DATABASE {{ db }}"
+      {% endfor %}
+    mode: "0755"
+  become: true
+
+- name: The proxy
+  ansible.builtin.include_tasks: "{{ role_path }}/../balancer/tasks/proxy.yml"
+  vars:
+    part: postgres
+    # Patroni's /primary answers 200 on the leader alone, at once after a
+    # switchover: one check takes a member in or out.
+    proxy: {name: postgres, mode: tcp, port: 5432, check: /primary, check_port: 8008, inter: 500ms, fall: 1, rise: 1, servers: "{{ range(1, reasonr_postgres.instances + 1) | map('string') | map('regex_replace', '^', 'postgres-') | list }}"}
+
+- name: The new instances up, none recreated
+  community.docker.docker_compose_v2:
+    project_src: /opt/reasonr/postgres
+    state: present
+    recreate: never
+    remove_orphans: true
+    # Not awaited here: a store that needs its quorum comes up with all
+    # its members, and an unhealthy one is found below, before the next.
+    wait: false
+  become: true
+
+- name: etcd's changed members, one at a time
+  ansible.builtin.include_tasks: "{{ role_path }}/../balancer/tasks/instance.yml"
+  vars: {part: postgres, service: "etcd-{{ item }}"}
+  loop: [1, 2, 3]
+
+- name: A leader, and every member streaming
+  ansible.builtin.shell: |
+    for i in $(seq 1 120); do
+      l=$(docker compose -f /opt/reasonr/postgres/compose.yaml exec -T postgres-1 /opt/patroni/bin/patronictl list -f json 2>/dev/null) || { sleep 2; continue; }
+      echo "$l" | python3 -c '
+    import json, sys
+    m = json.load(sys.stdin)
+    ok = any(x["Role"] == "Leader" and x["State"] == "running" for x in m) and all(x["Role"] == "Leader" or x["State"] == "streaming" for x in m) and len(m) == {{ reasonr_postgres.instances }}
+    sys.exit(0 if ok else 1)' && exit 0
+      sleep 2
+    done
+    exit 1
+  changed_when: false
+  become: true
+
+- name: The leader
+  ansible.builtin.shell: >-
+    docker compose -f /opt/reasonr/postgres/compose.yaml exec -T postgres-1 /opt/patroni/bin/patronictl list -f json
+    | python3 -c 'import json, sys; print([x["Member"] for x in json.load(sys.stdin) if x["Role"] == "Leader"][0])'
+  register: pg_leader
+  changed_when: false
+  become: true
+
+- name: The replicas' changes, one at a time
+  ansible.builtin.include_tasks: replica.yml
+  loop: "{{ range(1, reasonr_postgres.instances + 1) | map('string') | map('regex_replace', '^', 'postgres-') | reject('equalto', pg_leader.stdout | trim) | list }}"
+  loop_control: {loop_var: member}
+
+- name: The leader's change, after a switchover
+  ansible.builtin.include_tasks: leader.yml

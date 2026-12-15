@@ -13,7 +13,18 @@
     mode: "0640"
   become: true
 
+- name: Its servers as the role reaches them
+  ansible.builtin.set_fact:
+    vault_members: >-
+      {{ ['http://' ~ reasonr_address ~ ':8200'] if reasonr_vault.instances | default(1) | int == 1 else
+         range(1, reasonr_vault.instances + 1) | map('string') | map('regex_replace', '^', 'http://127.0.0.1:1820') | list }}
+
+- name: Its first
+  ansible.builtin.set_fact:
+    vault_api: "{{ vault_members | first }}"
+
 - name: The vault up, healthy
+  when: reasonr_vault.instances | default(1) | int == 1
   community.docker.docker_compose_v2:
     project_src: /opt/reasonr/vault
     state: present
@@ -21,5 +32,31 @@
     wait_timeout: 300
   become: true
 
+- name: The proxy
+  when: reasonr_vault.instances | default(1) | int > 1
+  ansible.builtin.include_tasks: "{{ role_path }}/../balancer/tasks/proxy.yml"
+  vars:
+    part: vault
+    proxy: {name: vault, mode: http, port: 8200, check: "/v1/sys/health?standbyok=true", servers: "{{ range(1, reasonr_vault.instances + 1) | map('string') | map('regex_replace', '^', 'vault-') | list }}"}
+
+- name: The new instances up, none recreated
+  when: reasonr_vault.instances | default(1) | int > 1
+  community.docker.docker_compose_v2:
+    project_src: /opt/reasonr/vault
+    state: present
+    recreate: never
+    remove_orphans: true
+    # Not awaited here: a store that needs its quorum comes up with all
+    # its members, and an unhealthy one is found below, before the next.
+    wait: false
+  become: true
+
 - name: Initialised, unsealed, set up
   ansible.builtin.include_tasks: setup.yml
+
+# A changed instance recreated at a time, unsealed again and back in the
+# raft cluster before the next: the cluster keeps its quorum.
+- name: The changed instances, one at a time
+  when: reasonr_vault.instances | default(1) | int > 1
+  ansible.builtin.include_tasks: instance.yml
+  loop: "{{ range(1, reasonr_vault.instances + 1) | list }}"

@@ -10,6 +10,17 @@ set -eu
 cd /tmp
 sudo -u postgres /opt/reasonr/barman/bin/barman-cloud-backup --endpoint-url "$S3_ENDPOINT" --gzip s3://backups/postgres pg{{ reasonr_postgres.version }}
 sudo -u postgres /opt/reasonr/barman/bin/barman-cloud-backup-delete --endpoint-url "$S3_ENDPOINT" --retention-policy "RECOVERY WINDOW OF 30 DAYS" s3://backups/postgres pg{{ reasonr_postgres.version }}
+{% elif reasonr_postgres.instances | default(1) | int > 1 %}
+# Patroni's leader backs up (compiler plan 0046).
+for i in $(seq 1 {{ reasonr_postgres.instances }}); do
+  c=reasonr-postgres-postgres-$i-1
+  [ "$(docker exec $c psql -U reasonr -d postgres -tAc 'select pg_is_in_recovery()' 2>/dev/null)" = f ] && break
+  c=
+done
+[ -n "$c" ] || { echo "no leader to back up" >&2; exit 1; }
+docker exec $c sh -c '
+  barman-cloud-backup --endpoint-url "$S3_ENDPOINT" --gzip s3://backups/postgres pg{{ reasonr_postgres.version }} &&
+  barman-cloud-backup-delete --endpoint-url "$S3_ENDPOINT" --retention-policy "RECOVERY WINDOW OF 30 DAYS" s3://backups/postgres pg{{ reasonr_postgres.version }}'
 {% else %}
 docker exec reasonr-postgres-postgres-1 sh -c '
   barman-cloud-backup --endpoint-url "$S3_ENDPOINT" --gzip s3://backups/postgres pg{{ reasonr_postgres.version }} &&

@@ -23,8 +23,8 @@
     mode: "0644"
   become: true
 
-- name: The backups' image's build context (plan 0042 §8)
-  when: reasonr_s3 is defined
+- name: The backups' image's build context (plan 0042 §8), Patroni's too
+  when: reasonr_s3 is defined or reasonr_postgres.instances | default(1) | int > 1
   block:
     - name: Its directory
       ansible.builtin.file:
@@ -37,6 +37,7 @@
         src: Dockerfile.j2
         dest: /opt/reasonr/postgres/image/Dockerfile
         mode: "0644"
+      register: pg_dockerfile
       become: true
     - name: Its scripts
       ansible.builtin.copy:
@@ -44,16 +45,29 @@
         dest: /opt/reasonr/postgres/image/
         mode: "0644"
       loop: [bucket.py, upload.py]
+      register: pg_scripts
       become: true
+    # Built again when its context changed: the tag stays, the image is new.
     - name: PostgreSQL with Barman Cloud
       community.docker.docker_image_build:
         name: reasonr-postgres
         tag: "{{ reasonr_postgres.version }}"
         path: /opt/reasonr/postgres/image
+        rebuild: "{{ 'always' if pg_dockerfile.changed or pg_scripts.changed else 'never' }}"
+      become: true
+    # The image's id in the containers' labels: an image built again under
+    # its tag changes their configuration, so they are recreated with it.
+    - name: Its id
+      ansible.builtin.command: docker image inspect -f '{{ '{{' }} .Id {{ '}}' }}' reasonr-postgres:{{ reasonr_postgres.version }}
+      register: pg_image
+      changed_when: false
+      check_mode: false
       become: true
 
 - name: The running cluster's major version
-  ansible.builtin.command: docker exec reasonr-postgres-postgres-1 psql -U reasonr -d reasonr -tAc "show server_version_num"
+  ansible.builtin.command: >-
+    docker exec reasonr-postgres-postgres-1{{ '-1' if reasonr_postgres.instances | default(1) | int > 1 else '' }}
+    psql -U reasonr -d reasonr -tAc "show server_version_num"
   register: pg_running
   failed_when: false
   changed_when: false
@@ -67,6 +81,11 @@
   ansible.builtin.fail:
     msg: "PostgreSQL runs {{ pg_running_major }}, the environment says {{ reasonr_postgres.version }}: a cluster is not downgraded (to roll a major update back, restore from the backups)"
   when: pg_running_major != '' and pg_running_major | int > reasonr_postgres.version | int
+
+- name: No major update of several instances yet (compiler plan 0046, Z4)
+  ansible.builtin.fail:
+    msg: "PostgreSQL in several instances runs {{ pg_running_major }}: its major update by a cluster beside filled by logical replication is not made yet"
+  when: pg_running_major != '' and pg_running_major | int < reasonr_postgres.version | int and reasonr_postgres.instances | default(1) | int > 1
 
 - name: A major update (plan 0042 §6), pg_upgrade into a new cluster, the old one kept
   when: pg_running_major != '' and pg_running_major | int < reasonr_postgres.version | int
@@ -124,12 +143,17 @@
   become: true
 
 - name: The postgres up, healthy
+  when: reasonr_postgres.instances | default(1) | int == 1
   community.docker.docker_compose_v2:
     project_src: /opt/reasonr/postgres
     state: present
     wait: true
     wait_timeout: 300
   become: true
+
+- name: The postgres in several instances (compiler plan 0046)
+  when: reasonr_postgres.instances | default(1) | int > 1
+  ansible.builtin.include_tasks: instances.yml
 
 - name: After a major update, the planner statistics
   ansible.builtin.command: docker exec reasonr-postgres-postgres-1 vacuumdb -U reasonr --all --analyze-in-stages

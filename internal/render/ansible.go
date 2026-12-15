@@ -476,7 +476,7 @@ func Ansible(e *env.Environment, out string) ([]string, error) {
 	vars["reasonr_services"] = services
 	for _, name := range e.Names() {
 		d := e.Dependencies[name]
-		v := map[string]any{"mode": d.Placement, "version": d.Version}
+		v := map[string]any{"mode": d.Placement, "version": d.Version, "instances": max(d.Instances, 1)}
 		if d.Server != "" {
 			v["server"] = d.Server
 		}

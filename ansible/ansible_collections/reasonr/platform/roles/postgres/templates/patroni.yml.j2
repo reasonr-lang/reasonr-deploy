@@ -1,0 +1,48 @@
+# {{ ansible_managed }}
+# Patroni of postgres-{{ i }} (compiler plan 0046): the cluster's members
+# find each other on the project's network, its leader in etcd.
+{% set backed_up = reasonr_s3 is defined %}
+scope: reasonr
+name: postgres-{{ i }}
+restapi:
+  listen: 0.0.0.0:8008
+  connect_address: postgres-{{ i }}:8008
+etcd3:
+  hosts: [{% for j in range(1, 4) %}etcd-{{ j }}:2379{{ ", " if not loop.last else "" }}{% endfor %}]
+bootstrap:
+  dcs:
+    ttl: 30
+    loop_wait: 10
+    retry_timeout: 10
+    maximum_lag_on_failover: 1048576
+    postgresql:
+      use_pg_rewind: true
+      parameters:
+        wal_level: replica
+        hot_standby: "on"
+        wal_log_hints: "on"
+        max_wal_senders: 10
+        max_replication_slots: 10
+{% if backed_up %}
+        # The WAL archived to the environment's S3 as it fills, or every 5
+        # minutes (plan 0042 §8), by whichever member leads.
+        archive_mode: "on"
+        archive_timeout: 300
+        archive_command: "barman-cloud-wal-archive --endpoint-url http://{{ reasonr_connections['s3'] }} --gzip s3://backups/postgres pg{{ reasonr_postgres.version }} %p"
+{% endif %}
+  initdb: [{encoding: UTF8}, data-checksums]
+  post_bootstrap: /init/post-bootstrap.sh
+postgresql:
+  listen: 0.0.0.0:5432
+  connect_address: postgres-{{ i }}:5432
+  data_dir: /var/lib/postgresql/data
+  bin_dir: /usr/lib/postgresql/{{ reasonr_postgres.version }}/bin
+  pgpass: /tmp/pgpass
+  authentication:
+    superuser: {username: reasonr, password: "{{ reasonr_secrets['postgres-password'] }}"}
+    replication: {username: replicator, password: "{{ reasonr_secrets['postgres-password'] }}"}
+    rewind: {username: reasonr, password: "{{ reasonr_secrets['postgres-password'] }}"}
+  pg_hba:
+    - local all all trust
+    - host replication replicator all scram-sha-256
+    - host all all all scram-sha-256

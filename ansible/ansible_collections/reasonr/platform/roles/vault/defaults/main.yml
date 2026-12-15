@@ -1,0 +1,5 @@
+---
+# The Vault servers of this host the role reaches (tasks/setup.yml): the
+# host's own; Compose's several instances set their own.
+vault_members: ["http://{{ reasonr_address }}:8200"]
+vault_api: "{{ vault_members | first }}"

@@ -1,0 +1,33 @@
+# {{ ansible_managed }}
+# The proxy of a dependency in several instances in Compose (compiler plan
+# 0046): its clients reach its usual port, the proxy the instances that
+# answer their check, each instance's address read again from Docker's
+# DNS as it is recreated.
+global
+    log stdout format raw local0
+
+defaults
+    log global
+    mode {{ proxy.mode }}
+    timeout connect 3s
+    timeout client 1h
+    timeout server 1h
+    timeout check 2s
+{% if proxy.mode == 'http' %}
+    option redispatch
+    retries 3
+    retry-on conn-failure empty-response 503
+{% endif %}
+    default-server init-addr last,libc,none resolvers docker inter {{ proxy.inter | default('1s') }} fall {{ proxy.fall | default(2) }} rise {{ proxy.rise | default(2) }}
+
+resolvers docker
+    nameserver dns 127.0.0.11:53
+    hold valid 1s
+
+listen {{ proxy.name }}
+    bind :{{ proxy.port }}
+    option httpchk GET {{ proxy.check }}
+    http-check expect status 200
+{% for s in proxy.servers %}
+    server {{ s }} {{ s }}:{{ proxy.port }} check{{ ' port ' ~ proxy.check_port if proxy.check_port | default(0) else '' }}{{ ' on-marked-down shutdown-sessions' if proxy.mode == 'tcp' else '' }}
+{% endfor %}

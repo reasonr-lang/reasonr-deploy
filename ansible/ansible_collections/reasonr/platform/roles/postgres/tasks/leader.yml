@@ -1,0 +1,25 @@
+---
+# The leader's container recreated only after the leadership moved to an
+# updated replica: Patroni's switchover, a second or two without writes,
+# which the engine answers 503 and the apps repeat.
+- name: The leader's configuration changed
+  ansible.builtin.shell: |
+    f=/opt/reasonr/postgres/compose.yaml
+    want=$(docker compose -f $f config --hash {{ pg_leader.stdout | trim }} | awk '{print $2}')
+    have=$(docker inspect -f '{{ '{{' }} index .Config.Labels "com.docker.compose.config-hash" {{ '}}' }}' $(docker compose -f $f ps -q {{ pg_leader.stdout | trim }}))
+    [ "$want" = "$have" ] && echo same || echo changed
+  register: leader_change
+  changed_when: false
+  become: true
+
+- name: The leadership switched over to a replica
+  when: "'changed' in leader_change.stdout"
+  ansible.builtin.shell: >-
+    docker compose -f /opt/reasonr/postgres/compose.yaml exec -T {{ pg_leader.stdout | trim }}
+    /opt/patroni/bin/patronictl switchover --leader {{ pg_leader.stdout | trim }} --force
+  become: true
+
+- name: The former leader recreated, streaming again
+  when: "'changed' in leader_change.stdout"
+  ansible.builtin.include_tasks: replica.yml
+  vars: {member: "{{ pg_leader.stdout | trim }}"}

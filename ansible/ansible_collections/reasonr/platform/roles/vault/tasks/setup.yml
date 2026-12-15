@@ -1,11 +1,17 @@
 ---
+# vault_members are the Vault servers of this host the role reaches, the
+# first one vault_api: the host's own, or in Compose each instance of
+# several at its port on the host's loopback (compiler plan 0046).
 # Vault initialised, unsealed and set up (the KMS's transit key, its policy,
 # the engine's token), the same for a container and for Linux services; a
 # raft cluster initialised once, every member unsealed.
 - name: Vault's state
   ansible.builtin.uri:
-    url: "http://{{ reasonr_address }}:8200/v1/sys/init"
+    url: "{{ vault_api }}/v1/sys/init"
   register: vault_init
+  until: vault_init.status == 200
+  retries: 60
+  delay: 2
   check_mode: false
 
 - name: Vault initialised, its unseal key and root token kept on the controller
@@ -14,7 +20,7 @@
   block:
     - name: Initialise
       ansible.builtin.uri:
-        url: "http://{{ reasonr_address }}:8200/v1/sys/init"
+        url: "{{ vault_api }}/v1/sys/init"
         method: PUT
         body_format: json
         body: {secret_shares: 1, secret_threshold: 1}
@@ -34,19 +40,20 @@
 - name: Unsealed (a member of a raft cluster once it joined)
   ansible.builtin.shell: |
     for i in $(seq 1 60); do
-      s=$(curl -fsS http://{{ reasonr_address }}:8200/v1/sys/seal-status) || { sleep 2; continue; }
+      s=$(curl -fsS {{ item }}/v1/sys/seal-status) || { sleep 2; continue; }
       echo "$s" | grep -q '"sealed":false' && exit 0
       echo "$s" | grep -q '"initialized":true' &&
-        curl -fsS -X PUT http://{{ reasonr_address }}:8200/v1/sys/unseal -d '{"key":"{{ vault_keys_data['keys'][0] }}"}' >/dev/null || true
+        curl -fsS -X PUT {{ item }}/v1/sys/unseal -d '{"key":"{{ vault_keys_data['keys'][0] }}"}' >/dev/null || true
       sleep 2
     done
     exit 1
+  loop: "{{ vault_members }}"
   changed_when: false
   check_mode: false
 
 - name: The active node
   ansible.builtin.uri:
-    url: "http://{{ reasonr_address }}:8200/v1/sys/leader"
+    url: "{{ vault_api }}/v1/sys/leader"
   register: vault_leader
   until: vault_leader.json.leader_address | default('') != ''
   retries: 60
@@ -57,7 +64,7 @@
 - name: The transit engine
   run_once: true
   ansible.builtin.uri:
-    url: "http://{{ reasonr_address }}:8200/v1/sys/mounts/transit"
+    url: "{{ vault_api }}/v1/sys/mounts/transit"
     method: POST
     headers: {X-Vault-Token: "{{ vault_keys_data.root_token }}"}
     body_format: json
@@ -67,7 +74,7 @@
 - name: The KMS's key
   run_once: true
   ansible.builtin.uri:
-    url: "http://{{ reasonr_address }}:8200/v1/transit/keys/{{ reasonr_vault.key | default('reasonr') }}"
+    url: "{{ vault_api }}/v1/transit/keys/{{ reasonr_vault.key | default('reasonr') }}"
     method: POST
     headers: {X-Vault-Token: "{{ vault_keys_data.root_token }}"}
     status_code: [204, 200]
@@ -75,7 +82,7 @@
 - name: The KMS's policy, the transit key alone
   run_once: true
   ansible.builtin.uri:
-    url: "http://{{ reasonr_address }}:8200/v1/sys/policies/acl/reasonr-kms"
+    url: "{{ vault_api }}/v1/sys/policies/acl/reasonr-kms"
     method: PUT
     headers: {X-Vault-Token: "{{ vault_keys_data.root_token }}"}
     body_format: json
@@ -101,7 +108,7 @@
   run_once: true
   when: engine_token.stat.exists
   ansible.builtin.uri:
-    url: "http://{{ reasonr_address }}:8200/v1/auth/token/lookup-self"
+    url: "{{ vault_api }}/v1/auth/token/lookup-self"
     headers: {X-Vault-Token: "{{ lookup('ansible.builtin.file', playbook_dir + '/vault-token') }}"}
     status_code: [200, 403]
   register: engine_token_valid
@@ -113,7 +120,7 @@
   block:
     - name: Made
       ansible.builtin.uri:
-        url: "http://{{ reasonr_address }}:8200/v1/auth/token/create-orphan"
+        url: "{{ vault_api }}/v1/auth/token/create-orphan"
         method: POST
         headers: {X-Vault-Token: "{{ vault_keys_data.root_token }}"}
         body_format: json

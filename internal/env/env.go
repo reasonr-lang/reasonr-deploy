@@ -133,7 +133,16 @@ type Dependency struct {
 	// Realms are Keycloak's realms made from the model (reasonr-auth
 	// realm), relative to the platform.
 	Realms []string `yaml:"realms"`
+	// Instances are its instances in Compose, on its host (compiler plan
+	// 0046): 0 or 1 — one, updated with a stop; several — no single point
+	// of failure, updated one instance at a time behind a proxy in its
+	// project (PostgreSQL: Patroni with its etcd; Vault: raft).
+	Instances int `yaml:"instances"`
 }
+
+// MinInstances are the fewest instances of a dependency in several: a
+// quorum of three where its store needs one.
+var MinInstances = map[string]int{"postgres": 2, "keycloak": 2, "vault": 3, "s3": 3}
 
 // Service is a process of the product's own: placed with the engine.
 type Service struct {

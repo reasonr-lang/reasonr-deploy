@@ -1,9 +1,10 @@
 # {{ ansible_managed }}
 # Keycloak on the PostgreSQL of the environment (its database keycloak),
 # the realms made from the model (reasonr-auth realm) imported at start.
+{% set n = reasonr_keycloak.instances | default(1) | int %}
 name: reasonr-keycloak
-services:
-  keycloak:
+{% macro keycloak(name) %}
+  {{ name }}:
     image: quay.io/keycloak/keycloak:{{ reasonr_keycloak.version }}
     restart: unless-stopped
     extra_hosts: {{ reasonr_extra_hosts | default([]) | to_json }}
@@ -16,6 +17,29 @@ services:
       KC_BOOTSTRAP_ADMIN_USERNAME: admin
       KC_BOOTSTRAP_ADMIN_PASSWORD: "{{ reasonr_secrets['keycloak-admin-password'] }}"
       KC_HOSTNAME: "{{ reasonr_domains.sso | default('http://' + reasonr_address + ':8180', true) }}"
+{% if n > 1 %}
+      # One cluster: the sessions' caches shared, the members found
+      # through the database (JDBC_PING).
+      KC_CACHE: ispn
+      KC_CACHE_STACK: jdbc-ping
+{% else %}
     ports: ["8180:8180"]
+{% endif %}
     volumes: ["./realms:/opt/keycloak/data/import:ro"]
     healthcheck: {test: ["CMD-SHELL", "exec 3<>/dev/tcp/127.0.0.1/9000 && printf 'GET /health/ready HTTP/1.0\\r\\n\\r\\n' >&3 && grep -q UP <&3"], interval: 5s, retries: 120}
+{% endmacro %}
+services:
+{% if n > 1 %}
+  # {{ n }} instances behind the proxy at 8180 (compiler plan 0046); the
+  # role makes the first alone, so the realms are imported once.
+{% for i in range(1, n + 1) %}
+{{ keycloak('keycloak-' ~ i) }}
+{%- endfor %}
+  proxy:
+    image: haproxy:{{ reasonr_proxy_version | default('3.2') }}
+    restart: unless-stopped
+    ports: ["8180:8180"]
+    volumes: ["./haproxy.cfg:/usr/local/etc/haproxy/haproxy.cfg:ro"]
+{% else %}
+{{ keycloak('keycloak') }}
+{%- endif %}
