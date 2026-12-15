@@ -91,6 +91,15 @@ func TestMe(t *testing.T) {
 	if err != nil || rep.Failed != 0 || len(paths) == 0 || paths[0] != "/riders/rider-1" {
 		t.Fatalf("%+v %v: paths %v", rep, err, paths)
 	}
+	// Renew: a sign-in at least that often, though the token lives 300 s.
+	c.Token.Renew = time.Second
+	tok := &tokens{cfg: c.Token, client: http.DefaultClient}
+	if _, err := tok.get(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if time.Until(tok.until) > time.Second {
+		t.Fatalf("the next sign-in in %s, renew 1s", time.Until(tok.until))
+	}
 	if err := c.Reach("", "sso.example.com"); err == nil {
 		t.Fatal("--sso without a scheme is taken")
 	}

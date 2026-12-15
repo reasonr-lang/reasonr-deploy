@@ -48,6 +48,10 @@ type Token struct {
 	SecretEnv   string `yaml:"secretEnv"`
 	User        string `yaml:"user"`
 	PasswordEnv string `yaml:"passwordEnv"`
+	// Renew signs in again at least this often (people signing in during
+	// the update: an identity provider's stop shows); 0 — when the token
+	// expires.
+	Renew time.Duration `yaml:"renew"`
 }
 
 // Request is one request of the load.
@@ -287,6 +291,9 @@ func (t *tokens) get(ctx context.Context) (string, error) {
 		return "", fmt.Errorf("token: HTTP %d", resp.StatusCode)
 	}
 	t.value, t.until = out.Token, time.Now().Add(time.Duration(max(out.Expires-30, 10))*time.Second)
+	if r := t.cfg.Renew; r > 0 && time.Now().Add(r).Before(t.until) {
+		t.until = time.Now().Add(r)
+	}
 	return t.value, nil
 }
 
