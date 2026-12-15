@@ -362,7 +362,15 @@ func Kubernetes(e *env.Environment, out string, g GitOps) ([]string, error) {
 				// Rolling: one at a time, the new one ready first.
 				"strategy": map[string]any{"type": "RollingUpdate", "rollingUpdate": map[string]any{"maxUnavailable": 0, "maxSurge": 1}},
 				"template": map[string]any{"metadata": map[string]any{"labels": labels},
-					"spec": map[string]any{"containers": []any{c}, "volumes": volumes}}}})
+					// The engine drains on SIGTERM (5 s out of the Service,
+					// then the requests in flight): well within the grace.
+					"spec": map[string]any{"containers": []any{c}, "volumes": volumes, "terminationGracePeriodSeconds": 30}}}})
+		// A node drained for maintenance takes one replica at a time
+		// (compiler plan 0046): the role keeps serving.
+		if e.Engine.Roles[r] >= 2 {
+			docs = append(docs, map[string]any{"apiVersion": "policy/v1", "kind": "PodDisruptionBudget", "metadata": meta(name, 4),
+				"spec": map[string]any{"maxUnavailable": 1, "selector": map[string]any{"matchLabels": labels}}})
+		}
 	}
 	// The engine's Service in the first wave: Keycloak's realm reaches the
 	// engine's phone provider by it, and its name resolves before the

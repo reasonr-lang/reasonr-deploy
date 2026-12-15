@@ -60,7 +60,13 @@ func TestKubernetes(t *testing.T) {
 		"name: engine-api", "replicas: 2", "name: engine-timers-dispatch", "- timers,dispatch",
 		"image: ghcr.io/acme/acme-app-app:1.0.0",
 		"value: postgres://acme:$(SECRET_POSTGRES_PASSWORD)@postgres:5432/acme",
-		"key: postgres-password", "path: /readyz", "maxUnavailable: 0")
+		"key: postgres-password", "path: /readyz", "maxUnavailable: 0",
+		"kind: PodDisruptionBudget", "maxUnavailable: 1", "terminationGracePeriodSeconds: 30")
+	// The api role on two replicas has its budget; the one replica of
+	// timers,dispatch has none (a budget of one would block every drain).
+	if n := strings.Count(engine, "kind: PodDisruptionBudget"); n != 1 {
+		t.Errorf("%d PodDisruptionBudgets, want the api role's only", n)
+	}
 	filepath.WalkDir(out, func(p string, d os.DirEntry, err error) error {
 		if err == nil && !d.IsDir() {
 			if data, _ := os.ReadFile(p); strings.Contains(string(data), "stringData") || strings.Contains(string(data), "lookup(") {
