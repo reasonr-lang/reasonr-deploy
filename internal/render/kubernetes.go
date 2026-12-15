@@ -686,7 +686,7 @@ func keycloakDB(e *env.Environment) map[string]any {
 	// a second: during PostgreSQL's switchover the pool's, made towards the
 	// stopping primary, held every sign-in for the pool's 5 s.
 	if c := Connection(e, "postgres"); strings.Contains(c, ",") {
-		db["url"] = "jdbc:postgresql://" + c + "/keycloak?targetServerType=primary&connectTimeout=1"
+		db["url"] = "jdbc:postgresql://" + c + "/keycloak?targetServerType=primary&hostRecheckSeconds=1&connectTimeout=1"
 	} else {
 		db["url"] = fmt.Sprintf("jdbc:postgresql://postgres:%d/keycloak?connectTimeout=1", Ports["postgres"])
 	}

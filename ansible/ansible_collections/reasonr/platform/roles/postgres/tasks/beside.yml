@@ -1,0 +1,80 @@
+---
+# A major update of PostgreSQL on Linux services (compiler plan 0046): the
+# new major's Patroni cluster (autobase made it on this group's hosts,
+# beside the serving one on reasonr_postgres_from) filled by logical
+# replication — step sync, after autobase — then turned to — step cutover,
+# after the engine took the DSN naming both clusters. Var: beside_step.
+- name: Each cluster's leader, by Patroni
+  ansible.builtin.uri:
+    url: "http://{{ hostvars[item].reasonr_address }}:8008/primary"
+    status_code: [200, 503]
+  register: beside_leaders
+  loop: "{{ groups['reasonr_postgres'] + groups['reasonr_postgres_from'] }}"
+  run_once: true
+  check_mode: false
+
+- name: The leaders
+  ansible.builtin.set_fact:
+    beside_new: "{{ beside_leaders.results | selectattr('status', 'eq', 200) | map(attribute='item') | select('in', groups['reasonr_postgres']) | first }}"
+    beside_old: "{{ beside_leaders.results | selectattr('status', 'eq', 200) | map(attribute='item') | select('in', groups['reasonr_postgres_from']) | first }}"
+    beside_databases: "{{ ['reasonr'] + (reasonr_postgres.databases | default(['audit', 'keycloak'])) }}"
+  run_once: true
+
+# The superuser's part on the old leader: the subscriptions' user, which
+# reads every row (row-level security hides the tenants' rows from their
+# owner) and drops slots, and each database publishing all its tables.
+- name: The old cluster publishes its tables
+  ansible.builtin.shell:
+    cmd: |
+      set -e
+      q() { runuser -u postgres -- psql -d "$1" -v ON_ERROR_STOP=1 -tAc "$2"; }
+      [ "$(q postgres "select count(*) from pg_roles where rolname = 'reasonr_upgrade'")" = 1 ] ||
+        q postgres "create role reasonr_upgrade login replication bypassrls in role pg_read_all_data"
+      q postgres "alter role reasonr_upgrade password '$PGPASS'"
+      for db in {{ beside_databases | join(' ') }}; do
+        [ "$(q $db "select count(*) from pg_publication where pubname = 'reasonr_upgrade'")" = 1 ] ||
+          { q $db "create publication reasonr_upgrade for all tables"; echo created; }
+      done
+  environment: {PGPASS: "{{ reasonr_secrets['postgres-password'] }}"}
+  register: beside_published
+  changed_when: "'created' in beside_published.stdout"
+  delegate_to: "{{ beside_old }}"
+  run_once: true
+  become: true
+  no_log: "{{ not (reasonr_debug | default(false)) }}"
+  when: beside_step == 'sync'
+
+- name: Its script
+  ansible.builtin.copy:
+    src: upgrade-beside.sh
+    dest: /opt/reasonr/upgrade-beside.sh
+    mode: "0700"
+  delegate_to: "{{ beside_new }}"
+  run_once: true
+  become: true
+
+- name: "The cluster beside: {{ beside_step }}"
+  ansible.builtin.command: /opt/reasonr/upgrade-beside.sh {{ beside_step }} {{ beside_databases | join(' ') }}
+  environment:
+    OLD_HOSTS: "{{ groups['reasonr_postgres_from'] | map('extract', hostvars, 'reasonr_address') | join(',') }}"
+    PGPASS: "{{ reasonr_secrets['postgres-password'] }}"
+  register: beside_run
+  changed_when: "'in step' in beside_run.stdout or 'serves' in beside_run.stdout"
+  delegate_to: "{{ beside_new }}"
+  run_once: true
+  become: true
+  no_log: "{{ not (reasonr_debug | default(false)) }}"
+
+- name: What it did
+  ansible.builtin.debug:
+    msg: "{{ beside_run.stdout_lines | default([]) }}"
+  run_once: true
+
+- name: The subscriptions' user dropped once the new cluster serves
+  ansible.builtin.command: runuser -u postgres -- psql -d postgres -tAc "drop role if exists reasonr_upgrade"
+  register: beside_dropped
+  changed_when: "'DROP' in beside_dropped.stdout"
+  delegate_to: "{{ beside_old }}"
+  run_once: true
+  become: true
+  when: beside_step == 'cutover'

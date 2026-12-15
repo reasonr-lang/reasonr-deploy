@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 
@@ -149,20 +150,29 @@ type Dependency struct {
 	// proxy in its project, PostgreSQL by Patroni with its etcd;
 	// Kubernetes: CloudNativePG's switchover, StatefulSets; Vault: raft).
 	Instances int `yaml:"instances"`
-	// Cluster names PostgreSQL's cluster in Kubernetes; "" — postgres.
+	// Cluster names PostgreSQL's cluster in Kubernetes or on Linux
+	// services (Patroni's scope); "" — postgres.
 	Cluster string `yaml:"cluster"`
-	// From is the cluster a major update of PostgreSQL in Kubernetes
-	// comes from (compiler plan 0046): it serves while this one, of the
-	// new version, is filled beside it by logical replication; then the
-	// engine's connection turns to this one. Removed, the old cluster is
-	// deleted; kept, it stays for a rollback.
+	// From is the cluster a major update of PostgreSQL in Kubernetes or on
+	// Linux services comes from (compiler plan 0046): it serves while this
+	// one, of the new version, is filled beside it by logical replication;
+	// then the engine's connection turns to this one. Removed, the old
+	// cluster is deleted (Kubernetes) or left to its hosts (Linux
+	// services); kept, it stays for a rollback.
 	From *From `yaml:"from"`
+	// Etcd are the hosts of Patroni's etcd on Linux services; by default
+	// PostgreSQL's hosts, then others up to three. A major update's new
+	// cluster takes the old one's: named here, they stay when from goes.
+	Etcd []string `yaml:"etcd"`
 }
 
 // From is the serving cluster of a major update.
 type From struct {
 	Cluster string `yaml:"cluster"`
 	Version string `yaml:"version"`
+	// Hosts are its hosts on Linux services, none of this cluster's: a
+	// host runs one Patroni.
+	Hosts []string `yaml:"hosts"`
 }
 
 // MinInstances are the fewest instances of a dependency in several: a
@@ -370,4 +380,23 @@ func (e *Environment) Path(p string) string {
 	}
 	abs, _ := filepath.Abs(filepath.Join(e.Root, p))
 	return abs
+}
+
+// EtcdHosts are Patroni's consensus: the cluster's hosts, and while they
+// are fewer than three, the other Linux services' hosts up to three, so a
+// two-member cluster keeps its quorum when one host goes.
+func EtcdHosts(e *Environment, pg []string) []string {
+	hosts := append([]string(nil), pg...)
+	for _, name := range e.Names() {
+		d := e.Dependencies[name]
+		if d.Placement != Systemd {
+			continue
+		}
+		for _, h := range d.Hosts {
+			if len(hosts) < 3 && !slices.Contains(hosts, h) {
+				hosts = append(hosts, h)
+			}
+		}
+	}
+	return hosts
 }

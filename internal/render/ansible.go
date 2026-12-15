@@ -19,7 +19,6 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
-	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -201,9 +200,17 @@ func Connection(e *env.Environment, part string) string {
 	// PostgreSQL by Patroni on several hosts: every member, the client
 	// finds the primary (target_session_attrs=read-write in the DSN).
 	if d := e.Dependencies[part]; d != nil && part == "postgres" && d.Placement == env.Systemd && len(d.Hosts) > 1 {
-		members := make([]string, len(d.Hosts))
+		var members []string
+		// During a major update the serving cluster's first (compiler plan
+		// 0046): the new one is read-only to the engine's user until its
+		// cutover, then the old one is, and the client turns by itself.
+		if d.From != nil {
+			for i := range d.From.Hosts {
+				members = append(members, fmt.Sprintf("%s-from-%d:%d", part, i+1, Ports[part]))
+			}
+		}
 		for i := range d.Hosts {
-			members[i] = fmt.Sprintf("%s-%d:%d", part, i+1, Ports[part])
+			members = append(members, fmt.Sprintf("%s-%d:%d", part, i+1, Ports[part]))
 		}
 		return strings.Join(members, ",")
 	}
@@ -233,6 +240,12 @@ func ExtraHosts(e *env.Environment) []string {
 			if len(d.Hosts) > 1 {
 				for i, h := range d.Hosts {
 					out = append(out, fmt.Sprintf("%s-%d:%s", name, i+1, e.Inventory.Hosts[h].Address))
+				}
+			}
+			// A major update's serving cluster: each by <part>-from-<i>.
+			if f := d.From; f != nil && d.Placement == env.Systemd {
+				for i, h := range f.Hosts {
+					out = append(out, fmt.Sprintf("%s-from-%d:%s", name, i+1, e.Inventory.Hosts[h].Address))
 				}
 			}
 		}
@@ -394,7 +407,15 @@ func Ansible(e *env.Environment, out string) ([]string, error) {
 			}
 			return map[string]any{"hosts": m}
 		}
-		children["etcd_cluster"] = set(etcdHosts(e, d.Hosts))
+		etcd := d.Etcd
+		if len(etcd) == 0 {
+			etcd = etcdHosts(e, d.Hosts)
+		}
+		children["etcd_cluster"] = set(etcd)
+		if f := d.From; f != nil {
+			// A major update's serving cluster (compiler plan 0046).
+			children["reasonr_postgres_from"] = set(f.Hosts)
+		}
 		children["master"] = set(d.Hosts[:1])
 		children["replica"] = set(d.Hosts[1:])
 		children["postgres_cluster"] = map[string]any{"children": map[string]any{"master": nil, "replica": nil}}
@@ -485,6 +506,9 @@ func Ansible(e *env.Environment, out string) ([]string, error) {
 		if d.Server != "" {
 			v["server"] = d.Server
 		}
+		if f := d.From; f != nil && d.Placement == env.Systemd {
+			v["from"] = map[string]any{"version": f.Version, "scope": patroniScope(e, f.Cluster)}
+		}
 		var realms []string
 		for _, r := range d.Realms {
 			realms = append(realms, e.Path(r))
@@ -523,7 +547,16 @@ func Ansible(e *env.Environment, out string) ([]string, error) {
 		d := e.Dependencies["postgres"]
 		v, _ := strconv.Atoi(d.Version)
 		vars["postgresql_version"] = v
-		vars["patroni_cluster_name"] = "reasonr-" + e.Name
+		vars["patroni_cluster_name"] = patroniScope(e, d.Cluster)
+		if f := d.From; f != nil {
+			// The cluster beside the serving one takes its etcd as it is.
+			var etcd []any
+			for _, h := range d.Etcd {
+				etcd = append(etcd, map[string]any{"host": e.Inventory.Hosts[h].Address, "port": 2379})
+			}
+			vars["dcs_exists"] = true
+			vars["patroni_etcd_hosts"] = etcd
+		}
 		vars["postgresql_users"] = []any{map[string]any{"name": "reasonr", "password": "{{ reasonr_secrets['postgres-password'] }}", "flags": "LOGIN"}}
 		var dbs []any
 		for _, db := range []string{"reasonr", "audit", "keycloak"} {
@@ -633,6 +666,16 @@ func Ansible(e *env.Environment, out string) ([]string, error) {
 			}},
 		})
 	}
+	// A major update of PostgreSQL on Linux services turns to the cluster
+	// beside once the engine names both (compiler plan 0046).
+	if d := e.Dependencies["postgres"]; pgPatroni && d.From != nil {
+		plays = append(plays, map[string]any{
+			"name": "the PostgreSQL cluster beside turned to", "hosts": "reasonr_postgres", "gather_facts": false,
+			"tasks": []any{map[string]any{"name": "The cutover",
+				"ansible.builtin.include_role": map[string]any{"name": "reasonr.platform.postgres", "tasks_from": "beside.yml"},
+				"vars":                         map[string]any{"beside_step": "cutover"}}},
+		})
+	}
 	// The backups (plan 0042 §8), where the environment has its S3 on its
 	// hosts. Beside Kubernetes too: PostgreSQL archives its WAL there from
 	// its start, and no Kubernetes backup has that S3 (the tenants' exports
@@ -724,21 +767,14 @@ func jumpArgs(host env.Host) string {
 	return `-o ProxyCommand="` + args + " " + addr + `"`
 }
 
-// etcdHosts are Patroni's consensus: the cluster's hosts, and while they
-// are fewer than three, the other Linux services' hosts up to three, so a
-// two-member cluster keeps its quorum when one host goes.
-func etcdHosts(e *env.Environment, pg []string) []string {
-	hosts := append([]string(nil), pg...)
-	for _, name := range e.Names() {
-		d := e.Dependencies[name]
-		if d.Placement != env.Systemd {
-			continue
-		}
-		for _, h := range d.Hosts {
-			if len(hosts) < 3 && !slices.Contains(hosts, h) {
-				hosts = append(hosts, h)
-			}
-		}
+// patroniScope is the Patroni cluster's name of the environment's
+// PostgreSQL cluster (postgres by default).
+func patroniScope(e *env.Environment, cluster string) string {
+	if cluster == "" || cluster == "postgres" {
+		return "reasonr-" + e.Name
 	}
-	return hosts
+	return "reasonr-" + e.Name + "-" + cluster
 }
+
+// etcdHosts are Patroni's consensus (env.EtcdHosts).
+func etcdHosts(e *env.Environment, pg []string) []string { return env.EtcdHosts(e, pg) }

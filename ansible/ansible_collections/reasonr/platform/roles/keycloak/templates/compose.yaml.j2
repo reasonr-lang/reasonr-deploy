@@ -11,7 +11,7 @@ name: reasonr-keycloak
     command: ["start", "--import-realm", "--http-enabled=true", "--http-port=8180", "--hostname-strict=false", "--health-enabled=true"]
     environment:
       KC_DB: postgres
-      KC_DB_URL: "jdbc:postgresql://{{ reasonr_connections['postgres'] }}/keycloak"
+      KC_DB_URL: "jdbc:postgresql://{{ reasonr_connections['postgres'] }}/keycloak?connectTimeout=1"
       KC_DB_USERNAME: reasonr
       KC_DB_PASSWORD: "{{ reasonr_secrets['postgres-password'] }}"
       KC_BOOTSTRAP_ADMIN_USERNAME: admin

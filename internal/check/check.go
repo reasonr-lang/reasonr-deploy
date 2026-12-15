@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -141,17 +142,34 @@ func Environment(e *env.Environment, manifest string) []Problem {
 			if name == "postgres" && d.Placement == env.Systemd {
 				oneDistribution(e, d.Hosts, errf)
 			}
-			if d.Cluster != "" || d.From != nil {
+			if d.Cluster != "" || d.From != nil || len(d.Etcd) > 0 {
+				onHosts := d.Placement == env.Systemd
 				switch f := d.From; {
-				case name != "postgres" || d.Placement != env.Kubernetes:
-					errf("dependencies.%s: cluster and from are PostgreSQL's in Kubernetes", name)
-				case f != nil && (f.Cluster == "" || f.Version == ""):
+				case name != "postgres" || (d.Placement != env.Kubernetes && !onHosts):
+					errf("dependencies.%s: cluster and from are PostgreSQL's in Kubernetes and on Linux services", name)
+				case len(d.Etcd) > 0 && !onHosts:
+					errf("dependencies.%s: etcd is Patroni's on Linux services", name)
+				case f != nil && !onHosts && (f.Cluster == "" || f.Version == ""):
 					errf("dependencies.%s.from: the serving cluster's name and version", name)
+				case f != nil && onHosts && (f.Version == "" || len(f.Hosts) == 0):
+					errf("dependencies.%s.from: the serving cluster's version and hosts", name)
+				case f != nil && onHosts && slices.ContainsFunc(f.Hosts, func(h string) bool { return slices.Contains(d.Hosts, h) }):
+					errf("dependencies.%s: the new cluster's hosts are none of from's: a host runs one Patroni", name)
+				case f != nil && onHosts && len(d.Hosts) < 2:
+					errf("dependencies.%s: a cluster beside is for several hosts; one host's major update is pg_upgrade's", name)
+				case f != nil && onHosts && len(d.Etcd) == 0:
+					errf("dependencies.%s: name Patroni's etcd hosts (etcd: %v): the new cluster takes the old one's, and they stay when from goes", name, env.EtcdHosts(e, f.Hosts))
 				case f != nil && f.Cluster == cmpOr(d.Cluster, "postgres"):
 					errf("dependencies.%s: the new cluster needs a name of its own (cluster), not %s", name, f.Cluster)
 				case f != nil && atoi(f.Version) >= atoi(d.Version):
 					errf("dependencies.%s.from: version %s is not older than %s: a major update goes up", name, f.Version, d.Version)
 				}
+			}
+			if f := d.From; f != nil && d.Placement == env.Systemd {
+				hosts(e, "dependencies."+name+".from", f.Hosts, errf)
+			}
+			if len(d.Etcd) > 0 {
+				hosts(e, "dependencies."+name+".etcd", d.Etcd, errf)
 			}
 			if d.Instances > 1 {
 				switch min, ok := env.MinInstances[name]; {

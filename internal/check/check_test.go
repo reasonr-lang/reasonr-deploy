@@ -125,6 +125,16 @@ func TestProblems(t *testing.T) {
 		{"a balancer of another placement",
 			map[string]string{"environment.yaml": "services: => balancer: {placement: kubernetes, version: \"3.2\", hosts: [app1]}\nservices:"},
 			`error: balancer: placement "kubernetes": compose or systemd`},
+		{"a cluster beside on the serving one's hosts",
+			map[string]string{
+				"environment.yaml": `postgres: {placement: compose, version: "19", hosts: [app1]} => postgres: {placement: systemd, version: "19", hosts: [app1, db2], cluster: pg19, from: {version: "18", hosts: [db2, db3]}, etcd: [app1, db2, db3]}`,
+				"inventory.yaml":   "os: debian-13} => os: debian-13}\n  db2: {address: 192.168.5.16, os: debian-13}\n  db3: {address: 192.168.5.17, os: debian-13}"},
+			"error: dependencies.postgres: the new cluster's hosts are none of from's: a host runs one Patroni"},
+		{"a cluster beside without its etcd named",
+			map[string]string{
+				"environment.yaml": `postgres: {placement: compose, version: "19", hosts: [app1]} => postgres: {placement: systemd, version: "19", hosts: [app1, db2], cluster: pg19, from: {version: "18", hosts: [db3, db4]}}`,
+				"inventory.yaml":   "os: debian-13} => os: debian-13}\n  db2: {address: 192.168.5.16, os: debian-13}\n  db3: {address: 192.168.5.17, os: debian-13}\n  db4: {address: 192.168.5.18, os: debian-13}"},
+			"error: dependencies.postgres: name Patroni's etcd hosts (etcd: [db3 db4 app1])"},
 		{"a role that is not one",
 			map[string]string{"environment.yaml": "  hosts: [app1]\n  env: =>   hosts: [app1]\n  roles: {web: 1}\n  env:"},
 			`error: engine.roles: "web" is not a role`},
