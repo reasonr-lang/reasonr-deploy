@@ -2,7 +2,7 @@
 # The compatibility checks of a release (plan 0042 §5), for a model: the
 # apps of the releases before draw the new screens (0.); during a rollout
 # the old and the new engines run together on the schema the new one
-# migrated (1., 2.).
+# migrated (1., 2.); a rolling update under load fails nothing (3.).
 #   1. the old release's tests pass on a database the new release migrated;
 #   2. both releases' engines serve that database at once, each running its
 #      own tests: each engine runs the other's test tenants' units with its
@@ -20,6 +20,7 @@ work=$(mktemp -d)
 cleanup() {
   [ -z "${pids:-}" ] || kill $pids 2>/dev/null || true
   [ -z "${pg:-}" ] || docker rm -f "$pg" >/dev/null 2>&1 || true
+  [ -z "${proxy:-}" ] || docker rm -f "$proxy" >/dev/null 2>&1 || true
   git worktree remove --force "$work/old" >/dev/null 2>&1 || true
   for w in "$work"/ui-*; do [ -d "$w" ] && git worktree remove --force "$w" >/dev/null 2>&1; done || true
 }
@@ -104,9 +105,10 @@ else
   say "the database migrated by the new release"
 fi
 
-serve() { # bin model port
-  "$1/reasonrd" serve --test --config "$work/engine.yaml" --model "$2" --listen "127.0.0.1:$3" >"$work/serve-$3.log" 2>&1 &
-  pids="$pids $!"
+serve() { # bin model port [config]
+  "$1/reasonrd" serve --test --config "${4:-$work/engine.yaml}" --model "$2" --listen "127.0.0.1:$3" >"$work/serve-$3.log" 2>&1 &
+  pid=$!
+  pids="$pids $pid"
   until curl -fsS "http://127.0.0.1:$3/readyz" >/dev/null 2>&1; do sleep 1; done
 }
 serve "$oldbin" "$work/old/src" 18901
@@ -130,3 +132,73 @@ wait $n || { ok=1; tail -20 "$work/new.out"; }
 tail -1 "$work/old.out" "$work/new.out"
 [ $ok = 0 ] || { say "2. the releases do not run together"; exit 1; }
 say "2. the old and the new engines serve one database at once, each release's tests passing"
+
+# 3. A rolling update under load (compiler plan 0046, Z7): two processes of
+#    the old release behind HAProxy, the old release's demos loading
+#    through it, each process replaced by the new release's in turn — the
+#    old one drained, the new one ready before the next. The demos load
+#    without a failure. COMPAT_ROLLOUT=false skips it.
+[ "${COMPAT_ROLLOUT:-true}" = true ] || { say "3. skipped (COMPAT_ROLLOUT=false)"; exit 0; }
+kill $pids 2>/dev/null || true
+wait 2>/dev/null || true
+pids=
+sed 's/^crypto:/ingress: [{ type: http, drain: 2s }]\ncrypto:/' "$work/engine.yaml" > "$work/rollout.yaml"
+mkdir -p "$work/proxy"
+cat > "$work/proxy/haproxy.cfg" <<CFG
+defaults
+    mode http
+    timeout connect 3s
+    timeout client 1h
+    timeout server 1h
+    option redispatch
+    retries 3
+    retry-on conn-failure empty-response 503
+    default-server inter 500ms fall 1 rise 1
+frontend engine
+    bind :18930
+    default_backend engine_api
+backend engine_api
+    option httpchk GET /readyz
+    server a host.docker.internal:18931 check
+    server b host.docker.internal:18932 check
+CFG
+proxy=reasonr-compat-proxy-$$
+docker run -d --name "$proxy" --add-host host.docker.internal:host-gateway -p 127.0.0.1:18930:18930 \
+  -v "$work/proxy:/usr/local/etc/haproxy:ro" "${HAPROXY_IMAGE:-haproxy:3.2}" >/dev/null
+serve "$oldbin" "$work/old/src" 18931 "$work/rollout.yaml"
+a=$pid
+serve "$oldbin" "$work/old/src" 18932 "$work/rollout.yaml"
+b=$pid
+until curl -fsS http://127.0.0.1:18930/readyz >/dev/null 2>&1; do sleep 1; done
+# The load: the old release's demos, again and again, through the proxy —
+# public commands, as people send them — into shared test tenants (test-*,
+# each process takes them on); a test's ephemeral tenant is the process's
+# that made it, so the tests cannot run across processes.
+# A demo that moves a test tenant's clock needs a tenant of its own
+# process: only the demos one process loads into a shared tenant are used.
+"$oldbin/reasonrd" demo list "$work/old/src" 2>/dev/null | while read -r d; do
+  if "$oldbin/reasonrd" demo load "$d" --tenant "test-rollout-check-$(echo "$d" | cksum | cut -d' ' -f1)" --url http://127.0.0.1:18931 "$work/old/src" >/dev/null 2>&1; then
+    echo "$d"
+  fi
+done >"$work/demos"
+[ -s "$work/demos" ] || { say "3. skipped: no demo of the model loads into a shared test tenant"; exit 0; }
+say "3. the load: $(paste -sd, "$work/demos")"
+(n=0; while [ ! -f "$work/rolled" ]; do
+  while read -r d; do
+    n=$((n + 1)) # a tenant each load: a demo takes the names it makes
+    "$oldbin/reasonrd" demo load "$d" --tenant "test-rollout-$n" --url http://127.0.0.1:18930 "$work/old/src" || exit 1
+  done <"$work/demos"
+done) >"$work/rollout.out" 2>&1 & t=$!
+sleep "${COMPAT_ROLLOUT_AFTER:-5}"
+for port in 18931 18932; do
+  old=$a
+  [ $port = 18931 ] || old=$b
+  kill -TERM "$old"
+  wait "$old" 2>/dev/null || true
+  serve "$newbin" src $port "$work/rollout.yaml"
+  say "3. the process at $port replaced by the new release's"
+done
+sleep "${COMPAT_ROLLOUT_AFTER:-5}"
+touch "$work/rolled"
+wait $t || { tail -20 "$work/rollout.out"; say "3. a request failed during the rolling update"; exit 1; }
+say "3. a rolling update under load: the old release's demos loaded without a failure while its processes were replaced"
