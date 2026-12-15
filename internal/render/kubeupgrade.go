@@ -64,7 +64,7 @@ for i in $(seq 1 3600); do
     # slot synchronized): nothing more reaches the new one.
     if [ "$(q "$NEW" "$db" "select count(*) from pg_subscription where subname = 'reasonr_upgrade_$db'" 2>/dev/null || echo 0)" = 1 ] &&
       [ "$(q "$OLD" postgres "select count(*) from pg_replication_slots where slot_name = 'reasonr_upgrade_$db'" 2>/dev/null || echo 1)" = 0 ]; then
-      echo "postgres: the slot of reasonr_upgrade_$db is gone on $OLD: remove cluster $NEW and its subscriptions to begin again"
+      echo "postgres: the slot of reasonr_upgrade_$db is gone on $OLD: remove cluster $NEW, its subscriptions and its WAL archive (its major's serverName in the backups' bucket) to begin again"
       exit 1
     fi
     [ "$pub" -gt 0 ] && [ "$got" = "$pub" ] || ok=0

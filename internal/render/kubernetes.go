@@ -682,10 +682,13 @@ func keycloakDB(e *env.Environment) map[string]any {
 	db := map[string]any{"vendor": "postgres", "database": "keycloak",
 		"usernameSecret": map[string]any{"name": "postgres-reasonr", "key": "username"},
 		"passwordSecret": map[string]any{"name": "postgres-reasonr", "key": "password"}}
+	// A new connection gives up on an address that does not answer within
+	// a second: during PostgreSQL's switchover the pool's, made towards the
+	// stopping primary, held every sign-in for the pool's 5 s.
 	if c := Connection(e, "postgres"); strings.Contains(c, ",") {
-		db["url"] = "jdbc:postgresql://" + c + "/keycloak?targetServerType=primary"
+		db["url"] = "jdbc:postgresql://" + c + "/keycloak?targetServerType=primary&connectTimeout=1"
 	} else {
-		db["host"] = "postgres"
+		db["url"] = fmt.Sprintf("jdbc:postgresql://postgres:%d/keycloak?connectTimeout=1", Ports["postgres"])
 	}
 	return db
 }
@@ -702,6 +705,10 @@ func cnpgSpec(version string, n int) map[string]any {
 		// than restarting it in place.
 		"instances":           max(n, 1),
 		"primaryUpdateMethod": "switchover",
+		// A switchover's replica takes the released lease within a second,
+		// not the two of the operator's default: the writes' wait
+		// (compiler plan 0046, D4).
+		"primaryLease": map[string]any{"retryPeriodSeconds": 1},
 		// CloudNativePG's image of the major version (from 19 only the
 		// suffixed tags): the system one, on Debian trixie, has Barman
 		// Cloud, which its backups and its recovery run.

@@ -1,15 +1,17 @@
 name: drill
 
 # The monthly drill (plan 0042 §8), reusable: the environment's backups
-# restored beside it, checked (CHECK), timed and deleted by reasonr-deploy
-# drill. The caller runs it on a schedule:
+# restored beside it, checked (CHECK), timed, updated under the platform's
+# probe (a PostgreSQL switchover and the engine rolled, no failed action;
+# compiler plan 0046) and deleted by reasonr-deploy drill. The caller runs
+# it on a schedule:
 #
 #   on: { schedule: [{ cron: "0 4 1 * *" }] }
 #   jobs:
 #     drill:
 #       uses: tycheg/reasonr-deploy/.github/workflows/drill.yml@v0.7.7
 #       with: { deploy-ref: v0.7.7, environment: staging-k8s, gitops: "${{ vars.GITOPS }}" }
-#       secrets: { gitops-token: "${{ secrets.GITOPS_TOKEN }}", kubeconfig: "${{ secrets.KUBECONFIG }}" }
+#       secrets: { gitops-token: "${{ secrets.GITOPS_TOKEN }}", kubeconfig: "${{ secrets.KUBECONFIG }}", probe-password: "${{ secrets.PROBE_PASSWORD }}" }
 
 on:
   workflow_call:
@@ -30,6 +32,9 @@ on:
       gitops-token:
         required: false
       kubeconfig:
+        required: false
+      # deploy/probe.yaml's person's password: without it, no update under load
+      probe-password:
         required: false
 
 jobs:
@@ -53,6 +58,7 @@ jobs:
           KUBECONFIG_DATA: ${{ secrets.kubeconfig }}
           GITOPS_URL: ${{ inputs.gitops }}
           GITOPS_TOKEN: ${{ secrets.gitops-token }}
+          PROBE_PASSWORD: ${{ secrets.probe-password }}
           ANSIBLE_COLLECTIONS_PATH: ${{ github.workspace }}/.reasonr-deploy/ansible
         run: |
           if [ -n "$KUBECONFIG_DATA" ]; then

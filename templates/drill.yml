@@ -1,8 +1,9 @@
 # The monthly drill (plan 0042 §8) as a GitLab CI/CD component: in a
 # scheduled pipeline, the environment's backups restored beside it, checked
 # (CHECK), timed and deleted by reasonr-deploy drill. Kubernetes takes the
-# CI/CD variables GITOPS_URL, GITOPS_TOKEN and KUBECONFIG (a file); Compose
-# and Linux services the hosts' SSH key.
+# CI/CD variables GITOPS_URL, GITOPS_TOKEN and KUBECONFIG (a file), and
+# with PROBE_PASSWORD updates the restored environment under the platform's
+# probe (compiler plan 0046); Compose and Linux services the hosts' SSH key.
 spec:
   inputs:
     stage:

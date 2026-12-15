@@ -7,6 +7,7 @@
 package probe
 
 import (
+	"cmp"
 	"context"
 	"crypto/rand"
 	"encoding/base64"
@@ -127,6 +128,9 @@ type Report struct {
 	Gap time.Duration `json:"gap"`
 	// Errors are the failed actions' last errors, the first ten.
 	Errors []string `json:"errors,omitempty"`
+	// Slowest are the five slowest actions, with the time they waited for
+	// a sign-in: what made p99.
+	Slowest []string `json:"slowest,omitempty"`
 }
 
 // MarshalJSON writes the durations as Go writes them (1.5s, 30ms).
@@ -154,6 +158,7 @@ func Run(ctx context.Context, c *Config, client *http.Client) (*Report, error) {
 		mu       sync.Mutex
 		rep      Report
 		lat      []time.Duration
+		slow     []slowAction
 		lastOK   = time.Now()
 		wg       sync.WaitGroup
 		interval = time.Duration(float64(time.Second) / c.Rate)
@@ -169,6 +174,10 @@ func Run(ctx context.Context, c *Config, client *http.Client) (*Report, error) {
 				rep.P50 = lat[len(lat)/2]
 				rep.P99 = lat[min(len(lat)-1, len(lat)*99/100)]
 			}
+			slices.SortFunc(slow, func(a, b slowAction) int { return cmp.Compare(b.took, a.took) })
+			for _, a := range slow[:min(5, len(slow))] {
+				rep.Slowest = append(rep.Slowest, a.String())
+			}
 			if g := time.Since(lastOK); g > rep.Gap {
 				rep.Gap = g
 			}
@@ -180,12 +189,13 @@ func Run(ctx context.Context, c *Config, client *http.Client) (*Report, error) {
 		go func(n int, r Request) {
 			defer wg.Done()
 			start := time.Now()
-			attempts, err := do(context.WithoutCancel(ctx), client, tok, c.URL, r, n)
+			attempts, signIn, err := do(context.WithoutCancel(ctx), client, tok, c.URL, r, n)
 			took := time.Since(start)
 			mu.Lock()
 			defer mu.Unlock()
 			rep.Requests++
 			lat = append(lat, took)
+			slow = append(slow, slowAction{r.Method + " " + r.Path, start, took, signIn})
 			switch {
 			case err != nil:
 				rep.Failed++
@@ -206,8 +216,22 @@ func Run(ctx context.Context, c *Config, client *http.Client) (*Report, error) {
 	}
 }
 
+// slowAction is an action's time, for the report's slowest.
+type slowAction struct {
+	what   string
+	at     time.Time
+	took   time.Duration
+	signIn time.Duration
+}
+
+func (a slowAction) String() string {
+	return fmt.Sprintf("%s at %s: %s (signing in %s)", a.what, a.at.UTC().Format("15:04:05.000"),
+		a.took.Round(time.Millisecond), a.signIn.Round(time.Millisecond))
+}
+
 // do sends one action as the apps do: repeated with its idempotency key.
-func do(ctx context.Context, client *http.Client, tok *tokens, base string, r Request, n int) (int, error) {
+// It also returns the time it waited for a sign-in.
+func do(ctx context.Context, client *http.Client, tok *tokens, base string, r Request, n int) (_ int, signIn time.Duration, _ error) {
 	id := uuid()
 	expand := func(s, me string) string {
 		return strings.NewReplacer("{id}", id, "{n}", fmt.Sprint(n), "{me}", me).Replace(s)
@@ -215,13 +239,16 @@ func do(ctx context.Context, client *http.Client, tok *tokens, base string, r Re
 	key := uuid()
 	var last error
 	for attempt := 0; ; attempt++ {
-		if t, err := tok.get(ctx); err != nil {
+		at := time.Now()
+		t, err := tok.get(ctx)
+		signIn += time.Since(at)
+		if err != nil {
 			last = err
 		} else {
 			me := subject(t)
 			req, err := http.NewRequestWithContext(ctx, r.Method, strings.TrimSuffix(base, "/")+expand(r.Path, me), strings.NewReader(expand(r.Body, me)))
 			if err != nil {
-				return attempt + 1, err
+				return attempt + 1, signIn, err
 			}
 			req.Header.Set("Content-Type", "application/json")
 			req.Header.Set("Idempotency-Key", key)
@@ -236,18 +263,18 @@ func do(ctx context.Context, client *http.Client, tok *tokens, base string, r Re
 				case resp.StatusCode == 502 || resp.StatusCode == 503 || resp.StatusCode == 504:
 					last = fmt.Errorf("HTTP %d", resp.StatusCode)
 				case resp.StatusCode >= 500:
-					return attempt + 1, fmt.Errorf("HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
+					return attempt + 1, signIn, fmt.Errorf("HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
 				case r.Expect != "" && !strings.Contains(string(body), expand(r.Expect, me)):
-					return attempt + 1, fmt.Errorf("HTTP %d without %q: %s", resp.StatusCode, expand(r.Expect, me), strings.TrimSpace(string(body)))
+					return attempt + 1, signIn, fmt.Errorf("HTTP %d without %q: %s", resp.StatusCode, expand(r.Expect, me), strings.TrimSpace(string(body)))
 				default:
-					return attempt + 1, nil // an answer, a business error included, is not downtime
+					return attempt + 1, signIn, nil // an answer, a business error included, is not downtime
 				}
 			} else {
 				last = err
 			}
 		}
 		if attempt >= len(Waits) {
-			return attempt + 1, last
+			return attempt + 1, signIn, last
 		}
 		time.Sleep(Waits[attempt])
 	}

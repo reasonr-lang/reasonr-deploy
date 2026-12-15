@@ -20,6 +20,7 @@ import (
 	"os/exec"
 	"os/signal"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"syscall"
 	"time"
@@ -384,7 +385,8 @@ func restoreCmd(name string, args []string, stdout, stderr io.Writer) int {
 	}
 	cmd := exec.Command("bash", "-c", ci.Restore)
 	cmd.Dir, cmd.Stdout, cmd.Stderr = *root, stdout, stderr
-	cmd.Env = append(os.Environ(), "ENVIRONMENT="+e.Name, "INTO="+*into, "TO="+*to, "REASONR_DEPLOY_BIN="+self, "TENANTS="+strings.Join(p.Tenants, " "),
+	cmd.Env = append(os.Environ(), "ENVIRONMENT="+e.Name, "INTO="+*into, "TO="+*to, "REASONR_DEPLOY_BIN="+self,
+		"REASONR_DEPLOY_PLATFORM="+runtime.GOOS+"/"+runtime.GOARCH, "TENANTS="+strings.Join(p.Tenants, " "),
 		fmt.Sprintf("DRILL=%t", name == "drill"))
 	if err := cmd.Run(); err != nil {
 		fmt.Fprintf(stderr, "reasonr-deploy: %s: %v\n", name, err)
