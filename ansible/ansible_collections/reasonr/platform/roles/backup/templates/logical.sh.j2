@@ -5,7 +5,10 @@
 set -eu
 d=$(date -u +%Y-%m-%dT%H%M%SZ)
 out=/opt/reasonr/backup/out/logical
-mkdir -p "$out"
+# The export runs as systemd's dynamic user, which writes here through
+# its bind mount; the directory above (0700) keeps everyone else out.
+install -d -m 1733 "$out"
+chmod 1733 "$out"
 set -a; . /opt/reasonr/backup/s3.env; set +a
 {% set service = reasonr_engine.processes[0].name %}
 for t in {{ reasonr_tenants | default(['default']) | join(' ') }}; do

@@ -95,9 +95,21 @@
   delegate_to: localhost
   become: false
 
+# A token of a Vault made again (its data lost, a new environment on the
+# same hosts) is refused: made again too.
+- name: The engine's token still valid
+  run_once: true
+  when: engine_token.stat.exists
+  ansible.builtin.uri:
+    url: "http://{{ reasonr_address }}:8200/v1/auth/token/lookup-self"
+    headers: {X-Vault-Token: "{{ lookup('ansible.builtin.file', playbook_dir + '/vault-token') }}"}
+    status_code: [200, 403]
+  register: engine_token_valid
+  check_mode: false
+
 - name: The engine's token, with the KMS's policy only, kept on the controller
   run_once: true
-  when: not engine_token.stat.exists
+  when: not engine_token.stat.exists or engine_token_valid.status != 200
   block:
     - name: Made
       ansible.builtin.uri:

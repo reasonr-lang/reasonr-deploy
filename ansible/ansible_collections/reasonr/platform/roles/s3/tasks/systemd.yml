@@ -96,9 +96,12 @@
 - name: Restarted where it changed
   ansible.builtin.meta: flush_handlers
 
-- name: Answering
+# Ready, not only answering: a store on several hosts serves once its
+# drives reach their quorum, and the engine's migration makes its bucket
+# right after.
+- name: Ready
   ansible.builtin.uri:
-    url: "http://{{ reasonr_address }}:9000/health"
+    url: "http://{{ reasonr_address }}:9000/health/ready"
   register: rustfs_up
   until: rustfs_up.status == 200
   retries: 90
