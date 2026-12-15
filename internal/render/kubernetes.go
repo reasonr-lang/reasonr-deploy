@@ -702,6 +702,11 @@ func cnpgSpec(version string, n int) map[string]any {
 		// Cloud, which its backups and its recovery run.
 		"imageName": "ghcr.io/cloudnative-pg/postgresql:" + version + "-system-trixie",
 		"storage":   map[string]any{"size": "2Gi"},
+		// A replication slot left behind (a major update's subscription
+		// stopped halfway) keeps the WAL it has not sent: past half the
+		// volume the slot is given up rather than the disk filled and the
+		// cluster stopped.
+		"postgresql": map[string]any{"parameters": map[string]any{"max_slot_wal_keep_size": "1GB"}},
 		"bootstrap": map[string]any{"initdb": map[string]any{"database": "reasonr", "owner": "reasonr",
 			"secret": map[string]any{"name": "postgres-reasonr"},
 			// The audit store and Keycloak's database, beside the engine's.

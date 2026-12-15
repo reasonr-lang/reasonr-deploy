@@ -88,7 +88,7 @@ for db in $DBS; do
   q "$NEW" "$db" "alter subscription reasonr_upgrade_$db disable" >/dev/null
   q "$NEW" "$db" "alter subscription reasonr_upgrade_$db set (slot_name = none)" >/dev/null
 done
-q "$OLD" postgres "select count(pg_drop_replication_slot(slot_name)) from pg_replication_slots where slot_name like 'reasonr_upgrade_%' and not active" >/dev/null
+q "$OLD" postgres "select count(pg_drop_replication_slot(slot_name)) from pg_replication_slots where (slot_name like 'reasonr_upgrade_%' or slot_name like 'pg_%_sync_%') and not active" >/dev/null
 echo "postgres: $NEW serves, $OLD kept read-only until from is removed"
 idle
 `

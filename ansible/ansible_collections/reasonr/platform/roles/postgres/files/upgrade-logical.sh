@@ -51,10 +51,12 @@ sync)
     fi
   done
   for i in $(seq 1 1800); do
+    # every table the old one publishes subscribed and copied
     behind=0
     for db in $dbs; do
-      c=$(q "$N" "$db" "select count(*) from pg_subscription_rel where srsubstate <> 'r'")
-      [ "$c" = 0 ] || behind=1
+      pub=$(q "$O" "$db" "select count(*) from pg_publication_tables where pubname = 'reasonr_upgrade'")
+      got=$(q "$N" "$db" "select count(*) filter (where srsubstate = 'r') from pg_subscription_rel")
+      [ "$pub" -gt 0 ] && [ "$got" = "$pub" ] || behind=1
     done
     [ $behind = 0 ] && { echo "in step: $dbs"; exit 0; }
     sleep 1
@@ -87,6 +89,9 @@ finish)
     [ "$(q "$N" "$db" "select count(*) from pg_subscription where subname = 'reasonr_upgrade_$db'")" = 0 ] ||
       q "$N" "$db" "drop subscription reasonr_upgrade_$db" >/dev/null
   done
+  # A table copy stopped halfway leaves its temporary slot, which keeps WAL.
+  q "$O" postgres "select count(pg_drop_replication_slot(slot_name)) from pg_replication_slots
+    where (slot_name like 'reasonr_upgrade_%' or slot_name like 'pg_%_sync_%') and not active" >/dev/null || true
   echo "PostgreSQL $new serves"
   ;;
 esac

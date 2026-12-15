@@ -30,6 +30,9 @@ bootstrap:
         max_replication_slots: 20
         max_logical_replication_workers: 8
         max_sync_workers_per_subscription: 6
+        # A slot left behind keeps the WAL it has not sent: past this it is
+        # given up rather than the disk filled and the cluster stopped.
+        max_slot_wal_keep_size: "{{ reasonr_postgres.slot_wal_keep | default('4GB') }}"
 {% if backed_up %}
         # The WAL archived to the environment's S3 as it fills, or every 5
         # minutes (plan 0042 §8), by whichever member leads.
