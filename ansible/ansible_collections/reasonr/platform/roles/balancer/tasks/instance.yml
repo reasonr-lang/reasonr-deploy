@@ -14,9 +14,10 @@
       # Healthy, by its own check: compose's --wait takes a container that
       # keeps restarting for one coming up; the next instance waits for this.
       for i in $(seq 1 600); do
-        h=$(docker inspect -f '{{ '{{' }} .State.Health.Status {{ '}}' }} {{ '{{' }} .RestartCount {{ '}}' }}' $(docker compose -f $f ps -q {{ service }}))
+        h=$(docker inspect -f '{{ '{{' }} if .State.Health {{ '}}' }}{{ '{{' }} .State.Health.Status {{ '}}' }}{{ '{{' }} else {{ '}}' }}{{ '{{' }} .State.Status {{ '}}' }}{{ '{{' }} end {{ '}}' }} {{ '{{' }} .RestartCount {{ '}}' }}' $(docker compose -f $f ps -q {{ service }}))
         case "$h" in
-          "healthy "*) echo recreated; exit 0 ;;
+          # healthy by its check, or running when it has none (a proxy)
+          "healthy "*|"running 0") echo recreated; exit 0 ;;
           *" 0") ;;
           *) echo "{{ service }} restarts: $h" >&2; exit 1 ;;
         esac

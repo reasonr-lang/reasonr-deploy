@@ -6,10 +6,19 @@
     mode: "0750"
   become: true
 
+# A directory, not the file, mounted: a file written again is a new one,
+# which a mount of the old file never shows.
+- name: HAProxy's configuration directory
+  ansible.builtin.file:
+    path: /opt/reasonr/balancer/conf
+    state: directory
+    mode: "0755"
+  become: true
+
 - name: HAProxy's configuration
   ansible.builtin.template:
     src: haproxy.cfg.j2
-    dest: /opt/reasonr/balancer/haproxy.cfg
+    dest: /opt/reasonr/balancer/conf/haproxy.cfg
     mode: "0644"
   become: true
   register: balancer_config
@@ -25,7 +34,7 @@
           image: haproxy:{{ reasonr_balancer.version }}
           restart: unless-stopped
           network_mode: host
-          volumes: ["/opt/reasonr/balancer/haproxy.cfg:/usr/local/etc/haproxy/haproxy.cfg:ro"]
+          volumes: ["/opt/reasonr/balancer/conf:/usr/local/etc/haproxy:ro"]
     mode: "0644"
   become: true
 

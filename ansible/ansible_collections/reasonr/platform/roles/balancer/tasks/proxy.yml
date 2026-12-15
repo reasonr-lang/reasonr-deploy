@@ -3,10 +3,20 @@
 # configuration in the dependency's project, taken without dropping a
 # connection. Vars: part, proxy (name, mode, port, check, check_port,
 # servers).
+# A directory, not the file, mounted into the proxy: a file written again
+# is a new one, which a mount of the old file never shows, and the proxy
+# reloaded the configuration it had.
+- name: "The {{ part }}'s proxy's directory"
+  ansible.builtin.file:
+    path: /opt/reasonr/{{ part }}/proxy
+    state: directory
+    mode: "0755"
+  become: true
+
 - name: "The {{ part }}'s proxy's configuration"
   ansible.builtin.template:
     src: "{{ role_path }}/../balancer/templates/proxy.cfg.j2"
-    dest: /opt/reasonr/{{ part }}/haproxy.cfg
+    dest: /opt/reasonr/{{ part }}/proxy/haproxy.cfg
     mode: "0644"
   register: proxy_config
   become: true
@@ -16,3 +26,10 @@
   when: proxy_config.changed
   failed_when: false   # not running yet: it starts with it
   become: true
+
+# Made, or made again when its own definition changed (its image, its
+# mount): its clients reconnect once; a new configuration alone is taken
+# by the reload above, without dropping a connection.
+- name: "The {{ part }}'s proxy up"
+  ansible.builtin.include_tasks: "{{ role_path }}/../balancer/tasks/instance.yml"
+  vars: {service: proxy}

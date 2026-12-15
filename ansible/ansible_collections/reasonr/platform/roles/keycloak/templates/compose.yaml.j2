@@ -39,7 +39,7 @@ services:
     image: haproxy:{{ reasonr_proxy_version | default('3.2') }}
     restart: unless-stopped
     ports: ["8180:8180"]
-    volumes: ["./haproxy.cfg:/usr/local/etc/haproxy/haproxy.cfg:ro"]
+    volumes: ["./proxy:/usr/local/etc/haproxy:ro"]
 {% else %}
 {{ keycloak('keycloak') }}
 {%- endif %}
