@@ -1,0 +1,46 @@
+name: model
+
+# The model's pipeline (plan 0042 §5), reusable: the framework's tools of
+# the model's Makefile, then make check — in a pull request only the tests
+# the change may affect. A model's ci.yml:
+#
+#   jobs:
+#     model:
+#       uses: tycheg/reasonr-deploy/.github/workflows/model.yml@v0.7.7
+#       with: { deploy-ref: v0.7.7 }
+
+on:
+  workflow_call:
+    inputs:
+      deploy-ref:
+        description: reasonr-deploy's version (its scripts)
+        type: string
+        default: main
+      go:
+        type: string
+        default: "1.27.4"
+      dir:
+        description: the part's directory (a project of one repository)
+        type: string
+        default: "."
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - uses: actions/checkout@v7
+        with:
+          repository: tycheg/reasonr-deploy
+          ref: ${{ inputs.deploy-ref }}
+          path: .reasonr-deploy
+      - uses: actions/setup-go@v7
+        with:
+          go-version: ${{ inputs.go }}
+          cache: false
+      - name: the tools, the checks, the tests
+        run: cd "${{ inputs.dir }}" && "$GITHUB_WORKSPACE/.reasonr-deploy/ci/model.sh"
+        env:
+          BASE: ${{ github.base_ref }}

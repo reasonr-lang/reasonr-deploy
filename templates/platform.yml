@@ -1,0 +1,32 @@
+# The platform's pipeline (plan 0042 §5) as a GitLab CI/CD component: the
+# tools and the pinned parts (make tools deps), then make check — the image,
+# the configurations against the model, the environments' descriptions,
+# the tests.
+spec:
+  inputs:
+    stage:
+      default: test
+    image:
+      default: golang:1.27.4
+    deploy-repo:
+      default: https://github.com/tycheg/reasonr-deploy.git
+    deploy-ref:
+      default: main
+    dir:
+      description: the part's directory (a project of one repository)
+      default: "."
+    targets:
+      description: the Makefile's targets after make tools deps
+      default: check
+---
+reasonr-platform:
+  stage: $[[ inputs.stage ]]
+  image: $[[ inputs.image ]]
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+  variables:
+    TARGETS: $[[ inputs.targets ]]
+  script:
+    - rm -rf .reasonr-deploy && git clone -q --depth 1 --branch "$[[ inputs.deploy-ref ]]" "$[[ inputs.deploy-repo ]]" .reasonr-deploy
+    - cd "$[[ inputs.dir ]]" && "$CI_PROJECT_DIR/.reasonr-deploy/ci/platform.sh"

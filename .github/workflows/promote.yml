@@ -1,0 +1,55 @@
+name: promote
+
+# A part's release promoted to the platform (plan 0042 §5), reusable: a pull
+# request moving the pin of the platform's Makefile, merging itself once its
+# checks pass with auto-merge (staging: the repository allows auto-merge and
+# protects main with the checks). In a model's release workflow:
+#
+#   promote:
+#     uses: tycheg/reasonr-deploy/.github/workflows/promote.yml@v0.7.7
+#     with: { platform: https://github.com/acme/acme-platform, pin: MODEL, version: "${{ github.ref_name }}", auto-merge: true }
+#     secrets: { token: "${{ secrets.PLATFORM_TOKEN }}" }
+
+on:
+  workflow_call:
+    inputs:
+      deploy-ref:
+        type: string
+        default: main
+      platform:
+        description: the platform repository (https)
+        type: string
+        required: true
+      pin:
+        description: the Makefile's variable (MODEL, UI, INTEGRATIONS…)
+        type: string
+        required: true
+      version:
+        type: string
+        required: true
+      auto-merge:
+        type: boolean
+        default: false
+    secrets:
+      token:
+        description: may push to the platform and open pull requests
+        required: true
+
+jobs:
+  promote:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          repository: tycheg/reasonr-deploy
+          ref: ${{ inputs.deploy-ref }}
+          path: .reasonr-deploy
+      - name: the pull request
+        run: .reasonr-deploy/ci/promote.sh
+        env:
+          PLATFORM_URL: ${{ inputs.platform }}
+          PROMOTE_TOKEN: ${{ secrets.token }}
+          PIN: ${{ inputs.pin }}
+          VERSION: ${{ inputs.version }}
+          AUTO_MERGE: ${{ inputs.auto-merge }}
+          FORGE: github

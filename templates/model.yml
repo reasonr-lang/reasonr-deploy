@@ -1,0 +1,36 @@
+# The model's pipeline (plan 0042 §5) as a GitLab CI/CD component: the
+# framework's tools of the model's Makefile, then make check — in a merge
+# request only the tests the change may affect. A model's .gitlab-ci.yml:
+#
+#   include:
+#     - component: $CI_SERVER_FQDN/tycheg/reasonr-deploy/model@v0.7.7
+#   # or, on an instance without the catalog:
+#     - remote: https://raw.githubusercontent.com/tycheg/reasonr-deploy/v0.7.7/templates/model.yml
+#       inputs: { deploy-ref: v0.7.7 }
+spec:
+  inputs:
+    stage:
+      default: test
+    image:
+      default: golang:1.27.4
+    deploy-repo:
+      description: reasonr-deploy's repository (its scripts)
+      default: https://github.com/tycheg/reasonr-deploy.git
+    deploy-ref:
+      default: main
+    dir:
+      description: the part's directory (a project of one repository)
+      default: "."
+---
+reasonr-model:
+  stage: $[[ inputs.stage ]]
+  image: $[[ inputs.image ]]
+  variables:
+    GIT_DEPTH: "0"
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+    - if: $CI_COMMIT_TAG
+  script:
+    - rm -rf .reasonr-deploy && git clone -q --depth 1 --branch "$[[ inputs.deploy-ref ]]" "$[[ inputs.deploy-repo ]]" .reasonr-deploy
+    - cd "$[[ inputs.dir ]]" && BASE="${CI_MERGE_REQUEST_TARGET_BRANCH_NAME:-}" "$CI_PROJECT_DIR/.reasonr-deploy/ci/model.sh"

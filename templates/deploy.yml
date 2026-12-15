@@ -1,0 +1,94 @@
+# An environment deployed from the platform (plan 0042 §5) as a GitLab
+# CI/CD component: main deploys the environment; a merge request gets a
+# preview (its own namespace), stopped when the merge request closes. In
+# Kubernetes the engine's image with the model is pushed (or loaded into the
+# kind cluster KIND) and the environment rendered into the GitOps repository,
+# which Argo CD applies; the CI/CD variables GITOPS_TOKEN (masked) and, for
+# previews, KUBECONFIG (a file) serve it. In Compose or Linux services the
+# collection's playbook runs.
+spec:
+  inputs:
+    stage:
+      default: deploy
+    image:
+      default: golang:1.27.4
+    deploy-repo:
+      default: https://github.com/tycheg/reasonr-deploy.git
+    deploy-ref:
+      default: main
+    environment:
+      description: the platform's environment main deploys
+    gitops:
+      description: the GitOps repository (https)
+      default: ""
+    gitops-repo:
+      description: the URL Argo CD reads it at (by default gitops)
+      default: ""
+    registry:
+      description: the registry the engine's image is pushed to ("" — not pushed)
+      default: ""
+    build:
+      description: makes the artifact's image the engine's is built on (make ui images)
+      default: ""
+    previews:
+      type: boolean
+      default: true
+---
+.reasonr-deploy:
+  stage: $[[ inputs.stage ]]
+  image: $[[ inputs.image ]]
+  resource_group: $[[ inputs.environment ]]
+  variables:
+    ENVIRONMENT: $[[ inputs.environment ]]
+    GITOPS_URL: $[[ inputs.gitops ]]
+    GITOPS_REPO: $[[ inputs.gitops-repo ]]
+    REGISTRY: $[[ inputs.registry ]]
+    BUILD: $[[ inputs.build ]]
+  before_script:
+    - rm -rf .reasonr-deploy && git clone -q --depth 1 --branch "$[[ inputs.deploy-ref ]]" "$[[ inputs.deploy-repo ]]" .reasonr-deploy
+    - export REASONR_DEPLOY_DIR="$PWD/.reasonr-deploy"
+    - make tools deps
+    - export PATH="$(go env GOPATH)/bin:$PATH"
+    - if [ -n "$REGISTRY" ]; then export PUSH=true; fi
+
+reasonr-deploy:
+  extends: .reasonr-deploy
+  rules:
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+  environment:
+    name: $[[ inputs.environment ]]
+  script:
+    - .reasonr-deploy/ci/deploy.sh
+
+reasonr-preview:
+  extends: .reasonr-deploy
+  resource_group: preview-$CI_MERGE_REQUEST_IID
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event" && "$[[ inputs.previews ]]" == "true"
+  variables:
+    PREVIEW: mr-$CI_MERGE_REQUEST_IID
+  environment:
+    name: preview/mr-$CI_MERGE_REQUEST_IID
+    on_stop: reasonr-preview-stop
+    auto_stop_in: 1 week
+  script:
+    - .reasonr-deploy/ci/deploy.sh
+
+reasonr-preview-stop:
+  extends: .reasonr-deploy
+  resource_group: preview-$CI_MERGE_REQUEST_IID
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event" && "$[[ inputs.previews ]]" == "true"
+      when: manual
+      allow_failure: true
+  variables:
+    PREVIEW: mr-$CI_MERGE_REQUEST_IID
+    STOP: "true"
+    GIT_STRATEGY: none
+  environment:
+    name: preview/mr-$CI_MERGE_REQUEST_IID
+    action: stop
+  before_script: []
+  script:
+    - rm -rf /tmp/reasonr-deploy-$CI_JOB_ID && git clone -q --depth 1 --branch "$[[ inputs.deploy-ref ]]" "$[[ inputs.deploy-repo ]]" /tmp/reasonr-deploy-$CI_JOB_ID
+    - REASONR_DEPLOY_DIR=/tmp/reasonr-deploy-$CI_JOB_ID /tmp/reasonr-deploy-$CI_JOB_ID/ci/deploy.sh

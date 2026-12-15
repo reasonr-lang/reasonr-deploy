@@ -224,6 +224,14 @@ func (e *Environment) ConfigFile() string {
 	return filepath.Join(e.Dir, e.Engine.Config)
 }
 
+// Preview is the environment as a pull request's preview: named
+// <env>-<name>, the rest the same.
+func (e *Environment) Preview(name string) *Environment {
+	c := *e
+	c.Name = e.Name + "-" + name
+	return &c
+}
+
 // Names are the dependencies' names, sorted.
 func (e *Environment) Names() []string {
 	var names []string

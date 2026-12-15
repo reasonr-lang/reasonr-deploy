@@ -76,6 +76,27 @@ func (s Secret) lookup() (string, error) {
 	return "", fmt.Errorf("a secret names env, file or vault")
 }
 
+// value reads a secret here and now: from the environment or the file.
+func (s Secret) value() (string, error) {
+	switch {
+	case s.Env != "":
+		v, ok := os.LookupEnv(s.Env)
+		if !ok {
+			return "", fmt.Errorf("$%s is not set", s.Env)
+		}
+		return v, nil
+	case s.File != "":
+		data, err := os.ReadFile(s.file)
+		if err != nil {
+			return "", fmt.Errorf("%v (reasonr-deploy secrets makes the generated ones)", err)
+		}
+		return strings.TrimRight(string(data), "\n"), nil
+	case s.Vault != "":
+		return "", fmt.Errorf("a secret in Vault reaches Kubernetes by an operator, not by reasonr-deploy")
+	}
+	return "", fmt.Errorf("a secret names env, file or vault")
+}
+
 // Secrets reads the environment's secrets.yaml.
 func Secrets(e *env.Environment) (map[string]Secret, error) {
 	data, err := os.ReadFile(filepath.Join(e.Dir, "secrets.yaml"))

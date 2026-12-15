@@ -2,9 +2,10 @@
 // environments (plan 0042 of reasonr-compiler).
 //
 //	reasonr-deploy check [-C platform] [-m components.yaml] [env…]
-//	reasonr-deploy render [-C platform] [-o dir] env
+//	reasonr-deploy render [-C platform] [-o dir] [--repo URL --path P] [--image ref] [--preview name] env
+//	reasonr-deploy image [-C platform] [--tag T] [--registry R] [--push] env
 //	reasonr-deploy needs [-C platform] env
-//	reasonr-deploy secrets [-C platform] env
+//	reasonr-deploy secrets [-C platform] [--kubernetes [--preview name]] env
 package main
 
 import (
@@ -12,7 +13,9 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"strings"
 
 	"github.com/tycheg/reasonr-deploy/internal/check"
 	"github.com/tycheg/reasonr-deploy/internal/env"
@@ -40,6 +43,8 @@ func run(args []string, stdout, stderr io.Writer) int {
 		return needsCmd(args[1:], stdout, stderr)
 	case "secrets":
 		return secretsCmd(args[1:], stdout, stderr)
+	case "image":
+		return imageCmd(args[1:], stdout, stderr)
 	case "help", "-h", "--help":
 		usage(stdout)
 		return 0
@@ -57,11 +62,16 @@ func usage(w io.Writer) {
                  placements, hosts, versions, the variables the engine
                  reads, the artifact
   render env     an Ansible environment's inventory, variables and playbook
-                 for the collection reasonr.platform (-o, default
-                 .deploy/<env>)
+                 for the collection reasonr.platform, or a Kubernetes
+                 environment's GitOps tree for Argo CD (-o, default
+                 .deploy/<env>; --repo, --path, --image, --preview)
+  image env      a Kubernetes environment's engine image: the artifact's
+                 with the model and its modules (--tag, --registry,
+                 --push)
   needs env      the dependencies the platform needs, and why
   secrets env    makes the files of the secrets marked generate that are
-                 missing (a local or a scratch environment)
+                 missing (a local or a scratch environment); --kubernetes
+                 prints them as Kubernetes Secrets
 
 Flags:
   -C dir         the platform's directory (default .)
@@ -125,6 +135,11 @@ func checkCmd(args []string, stdout, stderr io.Writer) int {
 func renderCmd(args []string, stdout, stderr io.Writer) int {
 	fl, root, manifest := flags("render", stderr)
 	out := fl.String("o", "", "the output directory")
+	repo := fl.String("repo", "", "kubernetes: the git repository Argo CD reads the rendered environment from")
+	revision := fl.String("revision", "HEAD", "kubernetes: its revision")
+	path := fl.String("path", "", "kubernetes: the rendered directory's path in it (default: -o relative to the platform)")
+	image := fl.String("image", "", "kubernetes: the engine's image (reasonr-deploy image prints it) in place of the artifact's")
+	preview := fl.String("preview", "", "kubernetes: a pull request's preview environment <env>-<preview>, in its own namespace")
 	if err := fl.Parse(args); err != nil || fl.NArg() != 1 {
 		fmt.Fprintln(stderr, "reasonr-deploy: render takes the environment: reasonr-deploy render staging")
 		return 2
@@ -142,8 +157,20 @@ func renderCmd(args []string, stdout, stderr io.Writer) int {
 	}
 	if *out == "" {
 		*out = filepath.Join(*root, ".deploy", e.Name)
+		if *preview != "" {
+			*out += "-" + *preview
+		}
 	}
-	files, err := render.Ansible(e, *out)
+	var files []string
+	if e.Deploy == env.Kubernetes {
+		p := *path
+		if p == "" {
+			p, _ = filepath.Rel(*root, *out)
+		}
+		files, err = render.Kubernetes(e, *out, render.GitOps{Repo: *repo, Revision: *revision, Path: p, Image: *image, Preview: *preview})
+	} else {
+		files, err = render.Ansible(e, *out)
+	}
 	if err != nil {
 		fmt.Fprintf(stderr, "reasonr-deploy: %v\n", err)
 		return 1
@@ -176,8 +203,67 @@ func needsCmd(args []string, stdout, stderr io.Writer) int {
 	return 0
 }
 
+// imageCmd is reasonr-deploy image [-C platform] [--tag T] [--push] env:
+// the engine's image of a Kubernetes environment — the artifact's image
+// with the model and its modules — built by docker. --tag makes the tag
+// <artifact's tag>-T, so a rollout sees a new image; --registry names it
+// in a registry; --push pushes it and prints it by digest.
+func imageCmd(args []string, stdout, stderr io.Writer) int {
+	fl, root, _ := flags("image", stderr)
+	tag := fl.String("tag", "", "the build's suffix of the image's tag, e.g. the model's commit")
+	push := fl.Bool("push", false, "push the image and print it by digest")
+	registry := fl.String("registry", "", "the registry the image is named in: <registry>/<name>-app:<tag>")
+	if err := fl.Parse(args); err != nil || fl.NArg() != 1 {
+		fmt.Fprintln(stderr, "reasonr-deploy: image takes the environment")
+		return 2
+	}
+	e, err := env.Load(*root, fl.Arg(0))
+	if err != nil {
+		fmt.Fprintf(stderr, "reasonr-deploy: %v\n", err)
+		return 2
+	}
+	dir := filepath.Join(*root, ".deploy", e.Name+"-image")
+	if err := render.AppContext(e, dir); err != nil {
+		fmt.Fprintf(stderr, "reasonr-deploy: image: %v\n", err)
+		return 1
+	}
+	image := render.AppImage(e)
+	if *registry != "" {
+		name := image[strings.LastIndex(image, "/")+1:]
+		image = strings.TrimSuffix(*registry, "/") + "/" + name
+	}
+	if *tag != "" {
+		image += "-" + *tag
+	}
+	docker := func(out io.Writer, args ...string) error {
+		cmd := exec.Command("docker", args...)
+		cmd.Stdout, cmd.Stderr = out, stderr
+		return cmd.Run()
+	}
+	if err := docker(io.Discard, "build", "-q", "-t", image, dir); err != nil {
+		fmt.Fprintf(stderr, "reasonr-deploy: image: %v\n", err)
+		return 1
+	}
+	if *push {
+		var digest strings.Builder
+		if err := docker(stderr, "push", "-q", image); err != nil {
+			fmt.Fprintf(stderr, "reasonr-deploy: image: %v\n", err)
+			return 1
+		}
+		if err := docker(&digest, "image", "inspect", "--format", "{{index .RepoDigests 0}}", image); err != nil {
+			fmt.Fprintf(stderr, "reasonr-deploy: image: %v\n", err)
+			return 1
+		}
+		image = strings.TrimSpace(digest.String())
+	}
+	fmt.Fprintln(stdout, image)
+	return 0
+}
+
 func secretsCmd(args []string, stdout, stderr io.Writer) int {
 	fl, root, _ := flags("secrets", stderr)
+	kube := fl.Bool("kubernetes", false, "print the environment's Kubernetes Secrets, for kubectl apply -f -")
+	preview := fl.String("preview", "", "--kubernetes: in a pull request's preview environment's namespace")
 	if err := fl.Parse(args); err != nil || fl.NArg() != 1 {
 		fmt.Fprintln(stderr, "reasonr-deploy: secrets takes the environment")
 		return 2
@@ -191,6 +277,15 @@ func secretsCmd(args []string, stdout, stderr io.Writer) int {
 	if err != nil {
 		fmt.Fprintf(stderr, "reasonr-deploy: %v\n", err)
 		return 1
+	}
+	if *kube {
+		data, err := render.KubernetesSecrets(e, *preview)
+		if err != nil {
+			fmt.Fprintf(stderr, "reasonr-deploy: %v\n", err)
+			return 1
+		}
+		_, _ = stdout.Write(data)
+		return 0
 	}
 	for _, f := range made {
 		fmt.Fprintln(stdout, f)
