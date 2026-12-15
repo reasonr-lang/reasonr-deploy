@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
-# The two compatibility checks of a release (plan 0042 §5), for a model:
-# during a rollout the old and the new engines run together on the schema
-# the new one migrated.
+# The compatibility checks of a release (plan 0042 §5), for a model: the
+# apps of the releases before draw the new screens (0.); during a rollout
+# the old and the new engines run together on the schema the new one
+# migrated (1., 2.).
 #   1. the old release's tests pass on a database the new release migrated;
 #   2. both releases' engines serve that database at once, each running its
 #      own tests: each engine runs the other's test tenants' units with its
@@ -20,6 +21,7 @@ cleanup() {
   [ -z "${pids:-}" ] || kill $pids 2>/dev/null || true
   [ -z "${pg:-}" ] || docker rm -f "$pg" >/dev/null 2>&1 || true
   git worktree remove --force "$work/old" >/dev/null 2>&1 || true
+  for w in "$work"/ui-*; do [ -d "$w" ] && git worktree remove --force "$w" >/dev/null 2>&1; done || true
 }
 trap cleanup EXIT
 pids=
@@ -47,6 +49,28 @@ engine() { # the release in $1 built into $2/bin
 newbin=$(engine "$PWD" "$work/new")
 oldbin=$(engine "$work/old" "$work/oldgo")
 say "the old release $OLD and the new one built"
+
+# 0. The apps of the releases before (compiler plan 0046, D5: two): a phone
+#    keeps its app until its store updates it, and the app draws the new
+#    screens with its own primitives' implementations, so the new model's
+#    primitives keep what those releases' rely on (reasonr check
+#    --against-ui). Their UIs read by this release's reasonr from their
+#    sources; one it cannot read is said, not compared.
+uis=()
+for tag in $(git tag --merged HEAD^ --sort=-v:refname | head -"${COMPAT_APP_RELEASES:-2}"); do
+  git worktree add -q --detach "$work/ui-$tag" "$tag"
+  if (cd "$work/ui-$tag" && export PATH="$newbin:$PATH" && reasonr mod download >/dev/null 2>&1 &&
+    reasonr build --dump-ui src >"$work/ui-$tag.json" 2>/dev/null); then
+    uis+=(--against-ui "$work/ui-$tag.json")
+  else
+    say "0. the UI of $tag is not read by this release's reasonr: not compared"
+  fi
+  git worktree remove --force "$work/ui-$tag"
+done
+if [ ${#uis[@]} -gt 0 ]; then
+  "$newbin/reasonr" check "${uis[@]}" src
+  say "0. the apps of the releases before draw the new screens"
+fi
 
 dsn=${COMPAT_DSN:-}
 if [ -z "$dsn" ]; then
