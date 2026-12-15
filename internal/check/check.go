@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 
 	"github.com/tycheg/reasonr-deploy/internal/env"
@@ -139,6 +140,18 @@ func Environment(e *env.Environment, manifest string) []Problem {
 			}
 			if name == "postgres" && d.Placement == env.Systemd {
 				oneDistribution(e, d.Hosts, errf)
+			}
+			if d.Cluster != "" || d.From != nil {
+				switch f := d.From; {
+				case name != "postgres" || d.Placement != env.Kubernetes:
+					errf("dependencies.%s: cluster and from are PostgreSQL's in Kubernetes", name)
+				case f != nil && (f.Cluster == "" || f.Version == ""):
+					errf("dependencies.%s.from: the serving cluster's name and version", name)
+				case f != nil && f.Cluster == cmpOr(d.Cluster, "postgres"):
+					errf("dependencies.%s: the new cluster needs a name of its own (cluster), not %s", name, f.Cluster)
+				case f != nil && atoi(f.Version) >= atoi(d.Version):
+					errf("dependencies.%s.from: version %s is not older than %s: a major update goes up", name, f.Version, d.Version)
+				}
 			}
 			if d.Instances > 1 {
 				switch min, ok := env.MinInstances[name]; {
@@ -321,4 +334,16 @@ func rel(e *env.Environment, file string) string {
 		return r
 	}
 	return file
+}
+
+func cmpOr(a, b string) string {
+	if a != "" {
+		return a
+	}
+	return b
+}
+
+func atoi(s string) int {
+	n, _ := strconv.Atoi(strings.SplitN(s, ".", 2)[0])
+	return n
 }

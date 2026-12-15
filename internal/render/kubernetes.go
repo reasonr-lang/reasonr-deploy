@@ -143,7 +143,13 @@ func Kubernetes(e *env.Environment, out string, g GitOps) ([]string, error) {
 		apps = append(apps, app("vault", ns, -1, map[string]any{"repoURL": "https://helm.releases.hashicorp.com", "chart": "vault", "targetRevision": vaultChart,
 			"helm": map[string]any{"valuesObject": vaultValues(max(d.Instances, 1))}}))
 	}
-	apps = append(apps, app("environment", ns, 0, map[string]any{"repoURL": g.Repo, "targetRevision": revision, "path": path("env")}, "SkipDryRunOnMissingResource=true"))
+	envApp := app("environment", ns, 0, map[string]any{"repoURL": g.Repo, "targetRevision": revision, "path": path("env")}, "SkipDryRunOnMissingResource=true", "RespectIgnoreDifferences=true")
+	if d := e.Dependencies["postgres"]; d != nil && d.Placement == env.Kubernetes {
+		// The Service postgres's selector: a major update's Job turns it to
+		// the new cluster (compiler plan 0046), which Argo CD leaves.
+		envApp["spec"].(map[string]any)["ignoreDifferences"] = []any{map[string]any{"group": "", "kind": "Service", "name": "postgres", "jsonPointers": []any{"/spec/selector"}}}
+	}
+	apps = append(apps, envApp)
 	for i, a := range apps {
 		if err := write(fmt.Sprintf("apps/%02d-%s.yaml", i, a.(map[string]any)["metadata"].(map[string]any)["name"]), a); err != nil {
 			return nil, err
@@ -203,22 +209,8 @@ func Kubernetes(e *env.Environment, out string, g GitOps) ([]string, error) {
 	s3Here := e.Dependencies["s3"] != nil && e.Dependencies["s3"].Placement == env.Kubernetes
 	backedUp := s3Here && g.Preview == "" && g.Restore == nil
 	if d := e.Dependencies["postgres"]; d != nil && d.Placement == env.Kubernetes {
-		spec := map[string]any{
-			// Several: the operator updates the replicas first, then switches
-			// the primary over to an updated one (compiler plan 0046), rather
-			// than restarting it in place.
-			"instances":           max(d.Instances, 1),
-			"primaryUpdateMethod": "switchover",
-			// CloudNativePG's image of the major version (from 19 only the
-			// suffixed tags): the system one, on Debian trixie, has Barman
-			// Cloud, which its backups and its recovery run.
-			"imageName": "ghcr.io/cloudnative-pg/postgresql:" + d.Version + "-system-trixie",
-			"storage":   map[string]any{"size": "2Gi"},
-			"bootstrap": map[string]any{"initdb": map[string]any{"database": "reasonr", "owner": "reasonr",
-				"secret": map[string]any{"name": "postgres-reasonr"},
-				// The audit store and Keycloak's database, beside the engine's.
-				"postInitSQL": []any{"CREATE DATABASE audit OWNER reasonr", "CREATE DATABASE keycloak OWNER reasonr"}}},
-		}
+		name := cmpOr(d.Cluster, "postgres")
+		spec := cnpgSpec(d.Version, d.Instances)
 		if backedUp {
 			spec["backup"] = postgresBackup(d.Version)
 		}
@@ -236,12 +228,49 @@ func Kubernetes(e *env.Environment, out string, g GitOps) ([]string, error) {
 			delete(origin, "data")
 			spec["externalClusters"] = []any{map[string]any{"name": "origin", "barmanObjectStore": origin}}
 		}
-		docs := []any{
-			map[string]any{"apiVersion": "postgresql.cnpg.io/v1", "kind": "Cluster", "metadata": meta("postgres", 0), "spec": spec},
-			// The engine's configuration reaches it as postgres:5432, as in the other ways.
-			alias("postgres", Ports["postgres"], map[string]any{"cnpg.io/cluster": "postgres", "cnpg.io/instanceRole": "primary"}),
+		serving := name
+		var upgrade []any
+		if f := d.From; f != nil && g.Restore == nil {
+			// A major update (compiler plan 0046, plan 0042's D5): the old
+			// cluster serves while this one, its schema imported, is filled
+			// by logical replication; the upgrade Job then turns the
+			// engine's connection to it.
+			serving = f.Cluster
+			old := cnpgSpec(f.Version, d.Instances)
+			old["enableSuperuserAccess"] = true
+			if backedUp {
+				old["backup"] = postgresBackup(f.Version)
+			}
+			spec["enableSuperuserAccess"] = true
+			spec["bootstrap"] = map[string]any{"initdb": map[string]any{"import": map[string]any{
+				"type": "monolith", "databases": pgDatabases, "roles": []any{"reasonr"}, "schemaOnly": true,
+				"source": map[string]any{"externalCluster": "previous"}}}}
+			spec["externalClusters"] = []any{map[string]any{"name": "previous",
+				"connectionParameters": map[string]any{"host": f.Cluster + "-rw", "user": "postgres", "dbname": "postgres"},
+				"password":             map[string]any{"name": f.Cluster + "-superuser", "key": "password"}}}
+			upgrade = append(upgrade, map[string]any{"apiVersion": "postgresql.cnpg.io/v1", "kind": "Cluster", "metadata": meta(f.Cluster, 0), "spec": old})
+			for _, v := range pgDatabases {
+				db := v.(string)
+				upgrade = append(upgrade,
+					map[string]any{"apiVersion": "postgresql.cnpg.io/v1", "kind": "Publication", "metadata": meta(f.Cluster+"-"+db, 1),
+						// A publication's name is the cluster's, not the database's.
+						"spec": map[string]any{"cluster": map[string]any{"name": f.Cluster}, "dbname": db, "name": "reasonr_upgrade_" + db,
+							"target": map[string]any{"allTables": true}}},
+					map[string]any{"apiVersion": "postgresql.cnpg.io/v1", "kind": "Subscription", "metadata": meta(name+"-"+db, 2),
+						"spec": map[string]any{"cluster": map[string]any{"name": name}, "dbname": db, "name": "reasonr_upgrade_" + db,
+							// The publication's database, not the external cluster's own.
+							"publicationName": "reasonr_upgrade_" + db, "publicationDBName": db, "externalClusterName": "previous"}})
+			}
+			upgrade = append(upgrade, pgUpgradeJob(meta, f.Cluster, name)...)
 		}
-		if err := write("env/10-postgres.yaml", docs...); err != nil {
+		docs := []any{
+			map[string]any{"apiVersion": "postgresql.cnpg.io/v1", "kind": "Cluster", "metadata": meta(name, 0), "spec": spec},
+			// The engine's configuration reaches it as postgres:5432, as in
+			// the other ways: the serving cluster's primary (during a major
+			// update the old one's until the upgrade Job turns it).
+			alias("postgres", Ports["postgres"], map[string]any{"cnpg.io/cluster": serving, "cnpg.io/instanceRole": "primary"}),
+		}
+		if err := write("env/10-postgres.yaml", append(docs, upgrade...)...); err != nil {
 			return nil, err
 		}
 	}
@@ -654,4 +683,28 @@ func keycloakDB(e *env.Environment) map[string]any {
 		db["host"] = "postgres"
 	}
 	return db
+}
+
+// pgDatabases are the databases of the environment's PostgreSQL: the
+// engine's, the audit store, Keycloak's.
+var pgDatabases = []any{"reasonr", "audit", "keycloak"}
+
+// cnpgSpec is a CloudNativePG cluster of the major version of n instances.
+func cnpgSpec(version string, n int) map[string]any {
+	return map[string]any{
+		// Several: the operator updates the replicas first, then switches
+		// the primary over to an updated one (compiler plan 0046), rather
+		// than restarting it in place.
+		"instances":           max(n, 1),
+		"primaryUpdateMethod": "switchover",
+		// CloudNativePG's image of the major version (from 19 only the
+		// suffixed tags): the system one, on Debian trixie, has Barman
+		// Cloud, which its backups and its recovery run.
+		"imageName": "ghcr.io/cloudnative-pg/postgresql:" + version + "-system-trixie",
+		"storage":   map[string]any{"size": "2Gi"},
+		"bootstrap": map[string]any{"initdb": map[string]any{"database": "reasonr", "owner": "reasonr",
+			"secret": map[string]any{"name": "postgres-reasonr"},
+			// The audit store and Keycloak's database, beside the engine's.
+			"postInitSQL": []any{"CREATE DATABASE audit OWNER reasonr", "CREATE DATABASE keycloak OWNER reasonr"}}},
+	}
 }

@@ -149,6 +149,20 @@ type Dependency struct {
 	// proxy in its project, PostgreSQL by Patroni with its etcd;
 	// Kubernetes: CloudNativePG's switchover, StatefulSets; Vault: raft).
 	Instances int `yaml:"instances"`
+	// Cluster names PostgreSQL's cluster in Kubernetes; "" — postgres.
+	Cluster string `yaml:"cluster"`
+	// From is the cluster a major update of PostgreSQL in Kubernetes
+	// comes from (compiler plan 0046): it serves while this one, of the
+	// new version, is filled beside it by logical replication; then the
+	// engine's connection turns to this one. Removed, the old cluster is
+	// deleted; kept, it stays for a rollback.
+	From *From `yaml:"from"`
+}
+
+// From is the serving cluster of a major update.
+type From struct {
+	Cluster string `yaml:"cluster"`
+	Version string `yaml:"version"`
 }
 
 // MinInstances are the fewest instances of a dependency in several: a

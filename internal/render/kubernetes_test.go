@@ -3,6 +3,7 @@ package render
 import (
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
 
@@ -307,5 +308,41 @@ func TestMigrationLimit(t *testing.T) {
 	vars, _ := os.ReadFile(filepath.Join(hout, "group_vars/all.yml"))
 	if !strings.Contains(string(vars), "refuse_rows: 5000") {
 		t.Errorf("the hosts' limit:\n%.400s", vars)
+	}
+}
+
+// A major update of PostgreSQL in Kubernetes (compiler plan 0046): the new
+// cluster beside the serving one, its schema imported, filled by
+// subscriptions to the old one's publications; the Service postgres stays
+// on the old one until the upgrade Job turns it, and Argo CD leaves that.
+func TestKubernetesMajorUpdate(t *testing.T) {
+	e, err := env.Load("../check/testdata/platform", "staging-k8s")
+	if err != nil {
+		t.Fatal(err)
+	}
+	d := e.Dependencies["postgres"]
+	d.Version, d.Cluster, d.From = "19", "postgres-19", &env.From{Cluster: "postgres", Version: "18"}
+	out := t.TempDir()
+	if _, err := Kubernetes(e, out, GitOps{Repo: "https://git.example.com/acme/gitops", Path: "k8s"}); err != nil {
+		t.Fatal(err)
+	}
+	pg, _ := os.ReadFile(filepath.Join(out, "env/10-postgres.yaml"))
+	for _, w := range []string{"name: postgres-19", "postgresql:19-system-trixie", "postgresql:18-system-trixie", "schemaOnly: true",
+		"host: postgres-rw", "kind: Publication", "kind: Subscription", "name: reasonr_upgrade_keycloak", "publicationDBName: keycloak",
+		"cnpg.io/cluster: postgres\n", "kind: Deployment"} {
+		if !strings.Contains(string(pg), w) {
+			t.Errorf("no %q in the PostgreSQL's update", w)
+		}
+	}
+	if !regexp.MustCompile(`name: OLD\s+value: postgres\s`).Match(pg) {
+		t.Error("the upgrade Job's old cluster")
+	}
+	apps, _ := filepath.Glob(filepath.Join(out, "apps/*environment*"))
+	if len(apps) == 0 {
+		t.Fatal("no environment application")
+	}
+	a, _ := os.ReadFile(apps[0])
+	if !strings.Contains(string(a), "/spec/selector") || !strings.Contains(string(a), "RespectIgnoreDifferences=true") {
+		t.Errorf("Argo CD turns the selector back:\n%s", a)
 	}
 }

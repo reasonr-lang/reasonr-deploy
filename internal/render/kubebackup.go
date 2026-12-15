@@ -301,9 +301,12 @@ func backups(e *env.Environment, meta func(string, int) map[string]any, engine f
 				"jobTemplate": map[string]any{"spec": map[string]any{"backoffLimit": 3, "template": map[string]any{"spec": spec}}}}}
 	}
 	if d := e.Dependencies["postgres"]; d != nil && d.Placement == env.Kubernetes {
-		docs = append(docs, map[string]any{"apiVersion": "postgresql.cnpg.io/v1", "kind": "ScheduledBackup", "metadata": meta("postgres-daily", 5),
+		// Named by its cluster: its cluster is immutable, a major update's new
+		// cluster has a schedule of its own.
+		cluster := cmpOr(d.Cluster, "postgres")
+		docs = append(docs, map[string]any{"apiVersion": "postgresql.cnpg.io/v1", "kind": "ScheduledBackup", "metadata": meta(cluster+"-daily", 5),
 			"spec": map[string]any{"schedule": "0 0 2 * * *", "immediate": true, "backupOwnerReference": "self",
-				"cluster": map[string]any{"name": "postgres"}}})
+				"cluster": map[string]any{"name": cluster}}})
 	}
 	if d := e.Dependencies["vault"]; d != nil && d.Placement == env.Kubernetes {
 		docs = append(docs, daily("vault-snapshot", "15 2 * * *", job(snapshotScript,
