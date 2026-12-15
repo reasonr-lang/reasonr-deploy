@@ -275,3 +275,37 @@ func TestKubernetesInstances(t *testing.T) {
 		}
 	}
 }
+
+// A migration's limit (compiler plan 0046): its plan runs first, and one
+// whose locks would make writes wait on a bigger table fails the Job
+// before the migration; the hosts' roles get the same limit.
+func TestMigrationLimit(t *testing.T) {
+	e, err := env.Load("../check/testdata/platform", "staging-k8s")
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.Engine.Migration = &env.Migration{RefuseRows: 100000}
+	out := t.TempDir()
+	if _, err := Kubernetes(e, out, GitOps{Repo: "https://git.example.com/acme/gitops", Path: "k8s"}); err != nil {
+		t.Fatal(err)
+	}
+	job, _ := os.ReadFile(filepath.Join(out, "env/40-engine.yaml"))
+	for _, w := range []string{"initContainers:", "name: plan", "- --plan", "- --refuse-rows", `- "100000"`} {
+		if !strings.Contains(string(job), w) {
+			t.Errorf("the migration's Job: no %q", w)
+		}
+	}
+	hosts, err := env.Load("../check/testdata/platform", "staging")
+	if err != nil {
+		t.Fatal(err)
+	}
+	hosts.Engine.Migration = &env.Migration{RefuseRows: 5000}
+	hout := t.TempDir()
+	if _, err := Ansible(hosts, hout); err != nil {
+		t.Fatal(err)
+	}
+	vars, _ := os.ReadFile(filepath.Join(hout, "group_vars/all.yml"))
+	if !strings.Contains(string(vars), "refuse_rows: 5000") {
+		t.Errorf("the hosts' limit:\n%.400s", vars)
+	}
+}

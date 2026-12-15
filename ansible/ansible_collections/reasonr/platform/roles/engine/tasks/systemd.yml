@@ -108,6 +108,18 @@
   become: true
   notify: Restart the engine
 
+# The plan first (compiler plan 0046): a migration whose locks would make
+# writes wait on a table above the environment's limit stops the release.
+- name: The migration's plan within the limit
+  when: reasonr_engine.refuse_rows | default(0) | int > 0
+  ansible.builtin.command: >-
+    systemd-run --wait --pipe --collect -p DynamicUser=true -p RootDirectory=/opt/reasonr/engine/root
+    -p "BindReadOnlyPaths=/opt/reasonr/engine/engine.yaml:/etc/reasonr/engine.yaml /opt/reasonr/engine/model:/model /opt/reasonr/engine/modules:/modules /etc/hosts /etc/resolv.conf"
+    -p EnvironmentFile=/opt/reasonr/engine/env
+    {{ reasonr_artifact.entrypoint }} migrate --plan --refuse-rows {{ reasonr_engine.refuse_rows }} --model /model --config /etc/reasonr/engine.yaml
+  changed_when: false
+  become: true
+
 - name: The migration first, once, before any process starts (plan 0042 §3.3)
   ansible.builtin.command: >-
     systemd-run --wait --pipe --collect -p DynamicUser=true -p RootDirectory=/opt/reasonr/engine/root

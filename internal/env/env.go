@@ -112,6 +112,8 @@ type Engine struct {
 	// Roles are the processes by their roles ("api", "timers,dispatch")
 	// and how many of each.
 	Roles map[string]int `yaml:"roles"`
+	// Migration is what a release's migration may do; nil — anything.
+	Migration *Migration `yaml:"migration"`
 	// Config is the engine's configuration, relative to the environment.
 	Config string `yaml:"config"`
 	// Hosts are the hosts it runs on (compose, systemd).
@@ -119,6 +121,14 @@ type Engine struct {
 	// Env are the variables the configuration reads (dsn_env, token_env,
 	// key_env…): text with ${connections.<part>} and ${secrets.<name>}.
 	Env map[string]string `yaml:"env"`
+}
+
+// Migration limits a release's migration (compiler plan 0046).
+type Migration struct {
+	// RefuseRows refuses, before it runs, a migration whose locks make
+	// writes wait until it commits on a table of more rows (reasonrd
+	// migrate --plan --refuse-rows): such a change is split over releases.
+	RefuseRows int64 `yaml:"refuseRows"`
 }
 
 // Dependency is a part the engine needs and where it is placed.

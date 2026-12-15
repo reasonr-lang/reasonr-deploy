@@ -447,13 +447,18 @@ func Ansible(e *env.Environment, out string) ([]string, error) {
 		envVars[k] = refRe.ReplaceAllString(v, "{{ reasonr_$1['$2'] }}")
 	}
 	procs := Processes(e)
+	refuse := int64(0)
+	if m := e.Engine.Migration; m != nil {
+		refuse = m.RefuseRows
+	}
 	vars["reasonr_engine"] = map[string]any{
-		"env":       envVars,
-		"mode":      e.Deploy,
-		"processes": procs,
-		"roles":     roles,
-		"config":    string(config),
-		"model":     e.Path(e.Artifact.Model),
+		"refuse_rows": refuse,
+		"env":         envVars,
+		"mode":        e.Deploy,
+		"processes":   procs,
+		"roles":       roles,
+		"config":      string(config),
+		"model":       e.Path(e.Artifact.Model),
 	}
 	mods, err := Modules(e.Path(e.Artifact.Model))
 	if err != nil {

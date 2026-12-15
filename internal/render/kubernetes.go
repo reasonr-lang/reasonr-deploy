@@ -352,13 +352,20 @@ func Kubernetes(e *env.Environment, out string, g GitOps) ([]string, error) {
 			"volumeMounts": []any{map[string]any{"name": "config", "mountPath": "/etc/reasonr"}}}
 	}
 	volumes := []any{map[string]any{"name": "config", "configMap": map[string]any{"name": "engine"}}}
+	migrateSpec := map[string]any{"restartPolicy": "OnFailure", "containers": []any{container("migrate")}, "volumes": volumes}
+	if m := e.Engine.Migration; m != nil && m.RefuseRows > 0 {
+		// The plan first (compiler plan 0046): a migration that would make
+		// writes wait on a bigger table fails the Job before it runs.
+		plan := container("migrate", "--plan", "--refuse-rows", fmt.Sprint(m.RefuseRows))
+		plan["name"] = "plan"
+		migrateSpec["initContainers"] = []any{plan}
+	}
 	docs := []any{
 		map[string]any{"apiVersion": "v1", "kind": "ConfigMap", "metadata": meta("engine", 1), "data": map[string]any{"engine.yaml": string(config)}},
 		// The migration first (plan 0042 §5): a hook before the rollout.
 		map[string]any{"apiVersion": "batch/v1", "kind": "Job", "metadata": map[string]any{"name": "engine-migrate", "namespace": ns,
 			"annotations": map[string]any{"argocd.argoproj.io/hook": "Sync", "argocd.argoproj.io/sync-wave": "3", "argocd.argoproj.io/hook-delete-policy": "BeforeHookCreation"}},
-			"spec": map[string]any{"backoffLimit": 20, "template": map[string]any{"spec": map[string]any{"restartPolicy": "OnFailure",
-				"containers": []any{container("migrate")}, "volumes": volumes}}}},
+			"spec": map[string]any{"backoffLimit": 20, "template": map[string]any{"spec": migrateSpec}}},
 	}
 	replicas := func(n int) int {
 		if g.Hold {
