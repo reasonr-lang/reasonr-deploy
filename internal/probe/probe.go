@@ -59,6 +59,10 @@ type Request struct {
 	Method string `yaml:"method"`
 	Path   string `yaml:"path"`
 	Body   string `yaml:"body"`
+	// Expect is text the answer holds when the action did what it does
+	// (expanded as the path): an answer without it — a refusal, an empty
+	// read of data the update lost — is a failed action.
+	Expect string `yaml:"expect"`
 }
 
 // Load reads a probe's configuration.
@@ -233,6 +237,8 @@ func do(ctx context.Context, client *http.Client, tok *tokens, base string, r Re
 					last = fmt.Errorf("HTTP %d", resp.StatusCode)
 				case resp.StatusCode >= 500:
 					return attempt + 1, fmt.Errorf("HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
+				case r.Expect != "" && !strings.Contains(string(body), expand(r.Expect, me)):
+					return attempt + 1, fmt.Errorf("HTTP %d without %q: %s", resp.StatusCode, expand(r.Expect, me), strings.TrimSpace(string(body)))
 				default:
 					return attempt + 1, nil // an answer, a business error included, is not downtime
 				}

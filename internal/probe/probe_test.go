@@ -100,6 +100,14 @@ func TestMe(t *testing.T) {
 	if time.Until(tok.until) > time.Second {
 		t.Fatalf("the next sign-in in %s, renew 1s", time.Until(tok.until))
 	}
+	// An answer without what the action does is a failed action: the
+	// person's data gone answers 200 too.
+	c.Requests = []Request{{Method: "GET", Path: "/riders/{me}", Expect: `"rider":"{me}"`}}
+	ctx2, cancel2 := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	defer cancel2()
+	if rep, err := Run(ctx2, c, nil); err != nil || rep.Failed == 0 {
+		t.Fatalf("an answer without the expected: %+v %v", rep, err)
+	}
 	if err := c.Reach("", "sso.example.com"); err == nil {
 		t.Fatal("--sso without a scheme is taken")
 	}
