@@ -23,9 +23,10 @@ defaults
 
 frontend engine
     bind :{{ reasonr_balancer_port | default(8080) }}
-    default_backend engine
+    default_backend engine_api
 
-backend engine
+# Not the frontend's name: HAProxy 3.3 and on refuse one name for both.
+backend engine_api
     balance roundrobin
 {% for s in reasonr_balancer.servers %}
     server engine-{{ loop.index }} {{ s }} check

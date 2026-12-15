@@ -606,6 +606,24 @@ func Ansible(e *env.Environment, out string) ([]string, error) {
 			"roles":  []string{"reasonr.platform.engine"},
 		})
 	}
+	// Every balancer reaches the engine, the standby ones too: one that
+	// cannot is found now, not when the floating address moves to it.
+	if e.Balancer != nil && !hostedOnly {
+		plays = append(plays, map[string]any{
+			"name":         "every balancer reaches the engine",
+			"hosts":        "reasonr_balancer",
+			"gather_facts": false,
+			"tasks": []any{map[string]any{
+				"name":                "The engine's readiness through this host's balancer",
+				"ansible.builtin.uri": map[string]any{"url": "http://127.0.0.1:{{ reasonr_balancer_port | default(8080) }}/readyz"},
+				"register":            "through",
+				"until":               "through.status == 200",
+				"retries":             30,
+				"delay":               2,
+				"check_mode":          false,
+			}},
+		})
+	}
 	// The backups (plan 0042 §8), where the environment has its S3 on its
 	// hosts. Beside Kubernetes too: PostgreSQL archives its WAL there from
 	// its start, and no Kubernetes backup has that S3 (the tenants' exports

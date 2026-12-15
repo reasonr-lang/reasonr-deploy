@@ -1,6 +1,7 @@
 # {{ ansible_managed }}
 # The engine's floating address on one balancer host at a time: the one
-# whose HAProxy runs, the first in the inventory's order before the others.
+# whose HAProxy runs, the first in the inventory's order before the others;
+# the hosts tell each other by unicast.
 vrrp_script haproxy_runs {
     script "/usr/bin/pidof haproxy"
     interval 1
@@ -14,6 +15,13 @@ vrrp_instance engine {
     virtual_router_id 51
     priority {{ 150 - groups['reasonr_balancer'].index(inventory_hostname) }}
     advert_int 1
+    # Unicast: clouds and virtual networks carry no multicast.
+    unicast_src_ip {{ bind_address }}
+    unicast_peer {
+{% for h in groups['reasonr_balancer'] if h != inventory_hostname %}
+        {{ hostvars[h].bind_address }}
+{% endfor %}
+    }
     virtual_ipaddress {
         {{ reasonr_balancer.address }}
     }
