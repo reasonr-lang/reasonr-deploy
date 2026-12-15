@@ -591,19 +591,23 @@ func Ansible(e *env.Environment, out string) ([]string, error) {
 			})
 		}
 	}
-	if e.Balancer != nil && !hostedOnly {
-		plays = append(plays, map[string]any{
-			"name":  "the balancer",
-			"hosts": "reasonr_balancer",
-			"roles": []string{"reasonr.platform.balancer"},
-		})
-	}
 	if !hostedOnly {
 		plays = append(plays, map[string]any{
 			"name":   "the engine, one host at a time",
 			"hosts":  "reasonr_engine",
 			"serial": 1,
 			"roles":  []string{"reasonr.platform.engine"},
+		})
+	}
+	// The balancer after the engine: a layout gaining it frees the port of
+	// the api role's single instance only once the engine's play removed
+	// that instance; once there, HAProxy runs through the engine's rolling
+	// update and takes a new configuration without dropping a connection.
+	if e.Balancer != nil && !hostedOnly {
+		plays = append(plays, map[string]any{
+			"name":  "the balancer",
+			"hosts": "reasonr_balancer",
+			"roles": []string{"reasonr.platform.balancer"},
 		})
 	}
 	// Every balancer reaches the engine, the standby ones too: one that

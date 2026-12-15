@@ -112,8 +112,8 @@ func TestBalancer(t *testing.T) {
 		}
 	}
 	site, _ := os.ReadFile(filepath.Join(out, "site.yml"))
-	if b, en := strings.Index(string(site), "reasonr.platform.balancer"), strings.Index(string(site), "reasonr.platform.engine"); b < 0 || b > en {
-		t.Errorf("the balancer's play not before the engine's:\n%s", site)
+	if b, en := strings.Index(string(site), "reasonr.platform.balancer"), strings.Index(string(site), "reasonr.platform.engine"); b < en {
+		t.Errorf("the balancer's play not after the engine's:\n%s", site)
 	}
 	if c, en := strings.Index(string(site), "every balancer reaches the engine"), strings.Index(string(site), "reasonr.platform.engine"); c < en {
 		t.Errorf("no check of every balancer after the engine:\n%s", site)

@@ -33,6 +33,8 @@
   community.docker.docker_compose_v2:
     project_src: /opt/reasonr/balancer
     state: present
+    wait: true   # HAProxy that cannot bind its port exits: a failure here
+    wait_timeout: 60
   become: true
 
 # HAProxy reloads its configuration without dropping a connection.

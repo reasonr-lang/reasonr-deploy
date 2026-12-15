@@ -30,12 +30,23 @@
   # Its output is the same with or without a change; a drift check
   # (--check) skips it.
 
+# Up creates the processes new to the project and removes those it no
+# longer has; it recreates none: a changed process (its image, its
+# variables) is recreated below one at a time, each ready again before
+# the next (compiler plan 0046), not all at once.
 - name: The engine up
   community.docker.docker_compose_v2:
     project_src: /opt/reasonr/engine
     state: present
+    recreate: never
+    remove_orphans: true
     pull: missing   # the images loaded from files are there already
   become: true
+
+- name: The changed processes recreated one at a time
+  ansible.builtin.include_tasks: recreate-one.yml
+  loop: "{{ reasonr_engine.processes }}"
+  loop_control: {loop_var: process}
 
 - name: Flush the restarts
   ansible.builtin.meta: flush_handlers
