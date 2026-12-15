@@ -226,4 +226,9 @@ func TestKubernetesHosted(t *testing.T) {
 	if !strings.Contains(string(site), "vitabaks.autobase.deploy_pgcluster") || strings.Contains(string(site), "reasonr.platform.engine") {
 		t.Errorf("the hosts' playbook:\n%s", site)
 	}
+	// PostgreSQL archives its WAL to the S3 beside it: the hosts make the
+	// bucket and the backups (no Kubernetes backup has that S3).
+	if !strings.Contains(string(site), "hosts: reasonr_postgres:reasonr_vault\n  name: the backups") {
+		t.Errorf("no backups in the hosts' playbook:\n%s", site)
+	}
 }

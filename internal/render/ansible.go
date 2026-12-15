@@ -606,12 +606,19 @@ func Ansible(e *env.Environment, out string) ([]string, error) {
 			"roles":  []string{"reasonr.platform.engine"},
 		})
 	}
-	// The backups (plan 0042 §8), where the environment has its S3.
-	if _, ok := groups["s3"]; ok && !hostedOnly {
+	// The backups (plan 0042 §8), where the environment has its S3 on its
+	// hosts. Beside Kubernetes too: PostgreSQL archives its WAL there from
+	// its start, and no Kubernetes backup has that S3 (the tenants' exports
+	// are not made then).
+	if _, ok := groups["s3"]; ok {
 		if _, ok := groups["postgres"]; ok {
+			hosts := "reasonr_postgres:reasonr_vault:reasonr_engine"
+			if hostedOnly {
+				hosts = "reasonr_postgres:reasonr_vault"
+			}
 			plays = append(plays, map[string]any{
 				"name":  "the backups",
-				"hosts": "reasonr_postgres:reasonr_vault:reasonr_engine",
+				"hosts": hosts,
 				"roles": []string{"reasonr.platform.backup"},
 			})
 		}
