@@ -242,6 +242,10 @@ func Kubernetes(e *env.Environment, out string, g GitOps) ([]string, error) {
 				old["backup"] = postgresBackup(f.Version)
 			}
 			spec["enableSuperuserAccess"] = true
+			// Its import runs at wal_level minimal, which slots synchronized
+			// refuse: they come with the cluster's next change, from removed.
+			delete(spec["postgresql"].(map[string]any)["parameters"].(map[string]any), "sync_replication_slots")
+			delete(spec, "replicationSlots")
 			spec["bootstrap"] = map[string]any{"initdb": map[string]any{"import": map[string]any{
 				"type": "monolith", "databases": pgDatabases, "roles": []any{"reasonr"}, "schemaOnly": true,
 				"source": map[string]any{"externalCluster": "previous"}}}}
@@ -259,7 +263,8 @@ func Kubernetes(e *env.Environment, out string, g GitOps) ([]string, error) {
 					map[string]any{"apiVersion": "postgresql.cnpg.io/v1", "kind": "Subscription", "metadata": meta(name+"-"+db, 2),
 						"spec": map[string]any{"cluster": map[string]any{"name": name}, "dbname": db, "name": "reasonr_upgrade_" + db,
 							// The publication's database, not the external cluster's own.
-							"publicationName": "reasonr_upgrade_" + db, "publicationDBName": db, "externalClusterName": "previous"}})
+							"publicationName": "reasonr_upgrade_" + db, "publicationDBName": db, "externalClusterName": "previous",
+							"parameters": subscriptionParameters(f.Version)}})
 			}
 			upgrade = append(upgrade, pgUpgradeJob(meta, f.Cluster, name)...)
 		}
@@ -706,10 +711,47 @@ func cnpgSpec(version string, n int) map[string]any {
 		// stopped halfway) keeps the WAL it has not sent: past half the
 		// volume the slot is given up rather than the disk filled and the
 		// cluster stopped.
-		"postgresql": map[string]any{"parameters": map[string]any{"max_slot_wal_keep_size": "1GB"}},
+		"postgresql": map[string]any{"parameters": pgParameters(version)},
+		// A major update's slot on this cluster follows its primary to a
+		// replica (from PostgreSQL 17): a switchover here does not lose it.
+		"replicationSlots": map[string]any{"highAvailability": map[string]any{"enabled": true, "synchronizeLogicalDecoding": pgMajor(version) >= 17}},
 		"bootstrap": map[string]any{"initdb": map[string]any{"database": "reasonr", "owner": "reasonr",
 			"secret": map[string]any{"name": "postgres-reasonr"},
 			// The audit store and Keycloak's database, beside the engine's.
 			"postInitSQL": []any{"CREATE DATABASE audit OWNER reasonr", "CREATE DATABASE keycloak OWNER reasonr"}}},
 	}
+}
+
+// pgParameters are a CloudNativePG cluster's: a major update's
+// subscriptions copy tables in parallel — a WAL sender, a slot and (from
+// 18) a replication origin each — a slot left behind keeps at most half
+// the volume's WAL, and (from 17) the replicas keep the logical slots.
+func pgParameters(version string) map[string]any {
+	p := map[string]any{"max_slot_wal_keep_size": "1GB", "max_wal_senders": "32", "max_replication_slots": "32",
+		"max_logical_replication_workers": "12", "max_sync_workers_per_subscription": "3"}
+	if pgMajor(version) >= 17 {
+		// The replicas take the logical slots over (synchronizeLogicalDecoding).
+		p["sync_replication_slots"], p["hot_standby_feedback"] = "on", "on"
+	}
+	if pgMajor(version) >= 18 {
+		p["max_active_replication_origins"] = "32"
+	}
+	return p
+}
+
+// subscriptionParameters are a major update's subscription's from the old
+// cluster of the version: rows written as its owner, a superuser (as the
+// tables' owner, row-level security refuses them); from 17 its slot one a
+// switchover of the old cluster keeps.
+func subscriptionParameters(from string) map[string]any {
+	p := map[string]any{"run_as_owner": "true"}
+	if pgMajor(from) >= 17 {
+		p["failover"] = "true"
+	}
+	return p
+}
+
+func pgMajor(version string) int {
+	n, _ := strconv.Atoi(version)
+	return n
 }

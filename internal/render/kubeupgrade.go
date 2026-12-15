@@ -60,6 +60,13 @@ for i in $(seq 1 3600); do
     if [ "$pub" -gt 0 ] && [ "$(q "$NEW" "$db" "select count(*) from pg_subscription_rel" 2>/dev/null || echo 0)" -lt "$pub" ]; then
       q "$NEW" "$db" "alter subscription reasonr_upgrade_$db refresh publication" >/dev/null 2>&1 || true
     fi
+    # Its slot on the old one gone (a primary changed there without the
+    # slot synchronized): nothing more reaches the new one.
+    if [ "$(q "$NEW" "$db" "select count(*) from pg_subscription where subname = 'reasonr_upgrade_$db'" 2>/dev/null || echo 0)" = 1 ] &&
+      [ "$(q "$OLD" postgres "select count(*) from pg_replication_slots where slot_name = 'reasonr_upgrade_$db'" 2>/dev/null || echo 1)" = 0 ]; then
+      echo "postgres: the slot of reasonr_upgrade_$db is gone on $OLD: remove cluster $NEW and its subscriptions to begin again"
+      exit 1
+    fi
     [ "$pub" -gt 0 ] && [ "$got" = "$pub" ] || ok=0
   done
   [ $ok = 1 ] && break
@@ -89,6 +96,11 @@ for db in $DBS; do
   q "$NEW" "$db" "alter subscription reasonr_upgrade_$db set (slot_name = none)" >/dev/null
 done
 q "$OLD" postgres "select count(pg_drop_replication_slot(slot_name)) from pg_replication_slots where (slot_name like 'reasonr_upgrade_%' or slot_name like 'pg_%_sync_%') and not active" >/dev/null
+# A former primary of the old one keeps the slots it had: they keep WAL,
+# and a replica does not take a slot of a name it has.
+for pod in $(kubectl get pod -l "cnpg.io/cluster=$OLD" -o jsonpath='{.items[*].metadata.name}'); do
+  kubectl exec "$pod" -c postgres -- psql -U postgres -tAc "select count(pg_drop_replication_slot(slot_name)) from pg_replication_slots where slot_type = 'logical' and not synced and not active and pg_is_in_recovery()" >/dev/null || true
+done
 echo "postgres: $NEW serves, $OLD kept read-only until from is removed"
 idle
 `

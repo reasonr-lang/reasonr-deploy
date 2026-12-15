@@ -47,7 +47,7 @@ sync)
       done
       [ "$(q "$O" "$db" "select count(*) from pg_publication where pubname = 'reasonr_upgrade'")" = 1 ] ||
         q "$O" "$db" "create publication reasonr_upgrade for all tables" >/dev/null
-      q "$N" "$db" "create subscription reasonr_upgrade_$db connection 'host=$O port=5432 dbname=$db user=reasonr password=$PGPASS' publication reasonr_upgrade" >/dev/null
+      q "$N" "$db" "create subscription reasonr_upgrade_$db connection 'host=$O port=5432 dbname=$db user=reasonr password=$PGPASS' publication reasonr_upgrade with (run_as_owner = true)" >/dev/null
     fi
   done
   for i in $(seq 1 1800); do
@@ -56,6 +56,12 @@ sync)
     for db in $dbs; do
       pub=$(q "$O" "$db" "select count(*) from pg_publication_tables where pubname = 'reasonr_upgrade'")
       got=$(q "$N" "$db" "select count(*) filter (where srsubstate = 'r') from pg_subscription_rel")
+      # The subscription holds to the old cluster's leader and its slot
+      # there: a switchover of the old cluster meanwhile loses them.
+      if [ "$(q "$O" postgres "select count(*) from pg_replication_slots where slot_name = 'reasonr_upgrade_$db'")" = 0 ]; then
+        echo "the slot of reasonr_upgrade_$db is gone on $O (a switchover of PostgreSQL $old): drop the new cluster to begin again" >&2
+        exit 1
+      fi
       [ "$pub" -gt 0 ] && [ "$got" = "$pub" ] || behind=1
     done
     [ $behind = 0 ] && { echo "in step: $dbs"; exit 0; }

@@ -26,10 +26,14 @@ bootstrap:
         wal_log_hints: "on"
         # A major update's subscriptions copy their tables in parallel, a
         # temporary slot each: one at a time it took minutes on the pilot.
-        max_wal_senders: 20
-        max_replication_slots: 20
-        max_logical_replication_workers: 8
-        max_sync_workers_per_subscription: 6
+        max_wal_senders: 32
+        max_replication_slots: 32
+        max_logical_replication_workers: 12
+        max_sync_workers_per_subscription: 3
+{% if m | int >= 18 %}
+        # A replication origin for each table being copied (PostgreSQL 18).
+        max_active_replication_origins: 32
+{% endif %}
         # A slot left behind keeps the WAL it has not sent: past this it is
         # given up rather than the disk filled and the cluster stopped.
         max_slot_wal_keep_size: "{{ reasonr_postgres.slot_wal_keep | default('4GB') }}"
