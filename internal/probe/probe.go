@@ -37,12 +37,15 @@ type Config struct {
 	Requests []Request `yaml:"requests"`
 }
 
-// Token is OAuth's client credentials grant: the client's secret is in an
-// environment variable.
+// Token is OAuth's client credentials grant, the client's secret in an
+// environment variable; with User, the password grant of a person (a test
+// user of the environment), the password in PasswordEnv.
 type Token struct {
-	URL       string `yaml:"url"`
-	Client    string `yaml:"client"`
-	SecretEnv string `yaml:"secretEnv"`
+	URL         string `yaml:"url"`
+	Client      string `yaml:"client"`
+	SecretEnv   string `yaml:"secretEnv"`
+	User        string `yaml:"user"`
+	PasswordEnv string `yaml:"passwordEnv"`
 }
 
 // Request is one request of the load.
@@ -218,7 +221,15 @@ func (t *tokens) get(ctx context.Context) (string, error) {
 	if t.value != "" && time.Now().Before(t.until) {
 		return t.value, nil
 	}
-	form := url.Values{"grant_type": {"client_credentials"}, "client_id": {t.cfg.Client}, "client_secret": {os.Getenv(t.cfg.SecretEnv)}}
+	form := url.Values{"grant_type": {"client_credentials"}, "client_id": {t.cfg.Client}}
+	if t.cfg.SecretEnv != "" {
+		form.Set("client_secret", os.Getenv(t.cfg.SecretEnv))
+	}
+	if t.cfg.User != "" {
+		form.Set("grant_type", "password")
+		form.Set("username", t.cfg.User)
+		form.Set("password", os.Getenv(t.cfg.PasswordEnv))
+	}
 	req, err := http.NewRequestWithContext(ctx, "POST", t.cfg.URL, strings.NewReader(form.Encode()))
 	if err != nil {
 		return "", err
