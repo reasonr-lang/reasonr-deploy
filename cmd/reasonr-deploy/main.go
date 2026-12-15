@@ -87,7 +87,8 @@ func usage(w io.Writer) {
   probe          an update's downtime (compiler plan 0046): the load of
                  deploy/probe.yaml on the environment's API until
                  --duration or a signal, repeated as the apps repeat;
-                 exit 1 when an action failed or p99 passed --p99 (2s)
+                 exit 1 when an action failed or p99 passed --p99 (2s);
+                 --url and --sso reach the API and the token elsewhere
   restore env    the environment's backups restored into <env>-<into> beside
                  it, every store to one point (--to, the latest by default),
                  the forget journal replayed before any traffic
@@ -433,10 +434,15 @@ func probeCmd(args []string, stdout, stderr io.Writer) int {
 	config := fs.String("config", "deploy/probe.yaml", "the probe")
 	dur := fs.Duration("duration", time.Hour, "the longest run; a signal ends it sooner")
 	budget := fs.Duration("p99", 2*time.Second, "the latency budget during the update")
+	api := fs.String("url", "", "the API instead of the probe's url")
+	sso := fs.String("sso", "", "the token's scheme and host instead of the probe's")
 	if err := fs.Parse(args); err != nil {
 		return 2
 	}
 	c, err := probe.Load(*config)
+	if err == nil {
+		err = c.Reach(*api, *sso)
+	}
 	if err != nil {
 		fmt.Fprintf(stderr, "reasonr-deploy: %v\n", err)
 		return 2

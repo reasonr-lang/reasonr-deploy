@@ -2,8 +2,11 @@ package probe
 
 import (
 	"context"
+	"encoding/base64"
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -51,5 +54,51 @@ func TestProbe(t *testing.T) {
 	}
 	if rep.Failed == 0 || rep.Passed(2*time.Second) || len(rep.Errors) == 0 {
 		t.Fatalf("a stop: %+v", rep)
+	}
+}
+
+// The signed-in person's actions: {me} is the token's subject; Reach moves
+// the API and the token's host, its path kept.
+func TestMe(t *testing.T) {
+	var paths []string
+	var mu sync.Mutex
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/realms/default/protocol/openid-connect/token" {
+			if r.FormValue("grant_type") != "password" || r.FormValue("username") != "rider" || r.FormValue("password") != "pw" {
+				w.WriteHeader(http.StatusUnauthorized)
+				return
+			}
+			claims := base64.RawURLEncoding.EncodeToString([]byte(`{"sub":"rider-1"}`))
+			_, _ = w.Write([]byte(`{"access_token":"h.` + claims + `.s","expires_in":300}`))
+			return
+		}
+		mu.Lock()
+		paths = append(paths, r.URL.Path)
+		mu.Unlock()
+		_, _ = w.Write([]byte(`{}`))
+	}))
+	defer srv.Close()
+	t.Setenv("PROBE_PASSWORD", "pw")
+	c := &Config{URL: "http://app.example.com", Rate: 50,
+		Token:    &Token{URL: "http://sso.example.com/realms/default/protocol/openid-connect/token", Client: "probe", User: "rider", PasswordEnv: "PROBE_PASSWORD"},
+		Requests: []Request{{Method: "GET", Path: "/riders/{me}"}}}
+	if err := c.Reach(srv.URL, srv.URL); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+	defer cancel()
+	rep, err := Run(ctx, c, nil)
+	if err != nil || rep.Failed != 0 || len(paths) == 0 || paths[0] != "/riders/rider-1" {
+		t.Fatalf("%+v %v: paths %v", rep, err, paths)
+	}
+	if err := c.Reach("", "sso.example.com"); err == nil {
+		t.Fatal("--sso without a scheme is taken")
+	}
+}
+
+func TestReportJSON(t *testing.T) {
+	out, err := json.Marshal(Report{Requests: 2, P50: 4193625, P99: 1500 * time.Millisecond, Gap: 100546958})
+	if err != nil || string(out) != `{"requests":2,"failed":0,"repeated":0,"p50":"4ms","p99":"1.5s","gap":"101ms"}` {
+		t.Fatalf("%s %v", out, err)
 	}
 }

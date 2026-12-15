@@ -9,6 +9,7 @@ package probe
 import (
 	"context"
 	"crypto/rand"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
@@ -33,7 +34,8 @@ type Config struct {
 	// Rate is the requests a second, spread over Requests in turn.
 	Rate float64 `yaml:"rate"`
 	// Requests are what a user does: {id} in a path or a body is a fresh
-	// UUID, {n} the request's number.
+	// UUID, {n} the request's number, {me} the subject of the token (the
+	// signed-in person's id).
 	Requests []Request `yaml:"requests"`
 }
 
@@ -74,6 +76,31 @@ func Load(path string) (*Config, error) {
 	return &c, nil
 }
 
+// Reach sends the load to api and asks for the token at sso — a scheme and
+// a host, the token's path kept — instead of the configuration's: the
+// environment reached another way than its users reach it (from inside a
+// cluster, where the port forwarded from outside reaches one process
+// only). "" keeps the configuration's.
+func (c *Config) Reach(api, sso string) error {
+	if api != "" {
+		c.URL = api
+	}
+	if sso == "" || c.Token == nil {
+		return nil
+	}
+	to, err := url.Parse(sso)
+	if err != nil || to.Host == "" {
+		return fmt.Errorf("--sso: a scheme and a host, not %q", sso)
+	}
+	u, err := url.Parse(c.Token.URL)
+	if err != nil {
+		return err
+	}
+	u.Scheme, u.Host = to.Scheme, to.Host
+	c.Token.URL = u.String()
+	return nil
+}
+
 // Waits are the waits between a request's attempts: the apps' (the
 // core's retryWaits).
 var Waits = []time.Duration{200 * time.Millisecond, 400 * time.Millisecond, 800 * time.Millisecond, 1600 * time.Millisecond, 3200 * time.Millisecond}
@@ -92,6 +119,17 @@ type Report struct {
 	Gap time.Duration `json:"gap"`
 	// Errors are the failed actions' last errors, the first ten.
 	Errors []string `json:"errors,omitempty"`
+}
+
+// MarshalJSON writes the durations as Go writes them (1.5s, 30ms).
+func (r Report) MarshalJSON() ([]byte, error) {
+	type plain Report
+	return json.Marshal(struct {
+		plain
+		P50 string `json:"p50"`
+		P99 string `json:"p99"`
+		Gap string `json:"gap"`
+	}{plain(r), r.P50.Round(time.Millisecond).String(), r.P99.Round(time.Millisecond).String(), r.Gap.Round(time.Millisecond).String()})
 }
 
 // Passed reports whether the update had no downtime: no failed action and
@@ -163,21 +201,22 @@ func Run(ctx context.Context, c *Config, client *http.Client) (*Report, error) {
 // do sends one action as the apps do: repeated with its idempotency key.
 func do(ctx context.Context, client *http.Client, tok *tokens, base string, r Request, n int) (int, error) {
 	id := uuid()
-	expand := func(s string) string {
-		return strings.NewReplacer("{id}", id, "{n}", fmt.Sprint(n)).Replace(s)
+	expand := func(s, me string) string {
+		return strings.NewReplacer("{id}", id, "{n}", fmt.Sprint(n), "{me}", me).Replace(s)
 	}
 	key := uuid()
 	var last error
 	for attempt := 0; ; attempt++ {
-		req, err := http.NewRequestWithContext(ctx, r.Method, strings.TrimSuffix(base, "/")+expand(r.Path), strings.NewReader(expand(r.Body)))
-		if err != nil {
-			return attempt + 1, err
-		}
-		req.Header.Set("Content-Type", "application/json")
-		req.Header.Set("Idempotency-Key", key)
 		if t, err := tok.get(ctx); err != nil {
 			last = err
 		} else {
+			me := subject(t)
+			req, err := http.NewRequestWithContext(ctx, r.Method, strings.TrimSuffix(base, "/")+expand(r.Path, me), strings.NewReader(expand(r.Body, me)))
+			if err != nil {
+				return attempt + 1, err
+			}
+			req.Header.Set("Content-Type", "application/json")
+			req.Header.Set("Idempotency-Key", key)
 			if t != "" {
 				req.Header.Set("Authorization", "Bearer "+t)
 			}
@@ -249,6 +288,23 @@ func (t *tokens) get(ctx context.Context) (string, error) {
 	}
 	t.value, t.until = out.Token, time.Now().Add(time.Duration(max(out.Expires-30, 10))*time.Second)
 	return t.value, nil
+}
+
+// subject is a JWT's sub: "" for another token.
+func subject(token string) string {
+	parts := strings.Split(token, ".")
+	if len(parts) != 3 {
+		return ""
+	}
+	payload, err := base64.RawURLEncoding.DecodeString(strings.TrimRight(parts[1], "="))
+	if err != nil {
+		return ""
+	}
+	var claims struct {
+		Sub string `json:"sub"`
+	}
+	_ = json.Unmarshal(payload, &claims)
+	return claims.Sub
 }
 
 func uuid() string {
