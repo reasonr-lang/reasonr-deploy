@@ -3,11 +3,11 @@
 # during a rollout the old and the new engines run together on the schema
 # the new one migrated.
 #   1. the old release's tests pass on a database the new release migrated;
-#   2. (COMPAT_MIXED=true) both releases' engines serve that database at
-#      once, each running its own tests. Not by default yet: a test's tenant
-#      lives in the engine that made it, and the other engine's dispatch,
-#      sharing the effect stream's cursor, passes over its units — the
-#      check needs test tenants the engines share.
+#   2. both releases' engines serve that database at once, each running its
+#      own tests: each engine runs the other's test tenants' units with its
+#      own model (shared test tenants, engine 0.7.8 and later; with an older
+#      old release the check is skipped and says so). COMPAT_MIXED=false
+#      skips it.
 # OLD is the old release, a git ref of the model (by default its tag before
 # HEAD; in a merge request its target branch); the new one is the working
 # tree. Each release's engine is built by its own Makefile (make tools)
@@ -89,7 +89,14 @@ serve "$oldbin" "$work/old/src" 18901
 "$oldbin/reasonrd" test --driver api --url http://127.0.0.1:18901 --parallel "$par" ${COMPAT_RUN:+--run "$COMPAT_RUN"} "$work/old/src"
 say "1. the old release's tests pass on the new release's schema"
 
-[ "${COMPAT_MIXED:-}" = true ] || { say "2. skipped (COMPAT_MIXED=true runs it)"; exit 0; }
+[ "${COMPAT_MIXED:-true}" = true ] || { say "2. skipped (COMPAT_MIXED=false)"; exit 0; }
+# Shared test tenants came with the engine 0.7.8: an older engine passes
+# over the other's test tenants' units, so the check would fail for it.
+oldv=$(go version -m "$oldbin/reasonrd" | awk '$1 == "dep" && $2 == "github.com/tycheg/reasonr-engine" {print $3}')
+if [ -n "$oldv" ] && [ "$(printf '%s\nv0.7.8\n' "$oldv" | sort -V | head -1)" != v0.7.8 ]; then
+  say "2. skipped: the old release's engine $oldv shares no test tenants (0.7.8 and later do)"
+  exit 0
+fi
 serve "$newbin" src 18902
 "$oldbin/reasonrd" test --driver api --url http://127.0.0.1:18901 --parallel "$par" "$work/old/src" >"$work/old.out" 2>&1 & o=$!
 "$newbin/reasonrd" test --driver api --url http://127.0.0.1:18902 --parallel "$par" src >"$work/new.out" 2>&1 & n=$!
