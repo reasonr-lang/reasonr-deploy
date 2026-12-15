@@ -15,7 +15,8 @@ services:
 {% if n > 1 %}
   # PostgreSQL in {{ n }} instances under Patroni, its leader kept in an etcd
   # of three (compiler plan 0046); the clients reach the proxy at 5432,
-  # which sends them to the leader alone.
+  # which sends them to the serving cluster's leader alone. During a major
+  # update the next major's cluster runs beside it.
 {% for j in range(1, 4) %}
   etcd-{{ j }}:
     image: quay.io/coreos/etcd:{{ reasonr_etcd_version | default('v3.5.21') }}
@@ -28,10 +29,15 @@ services:
     volumes: ["etcd-{{ j }}:/etcd-data"]
     healthcheck: {test: ["CMD", "etcdctl", "endpoint", "health"], interval: 2s, retries: 60}
 {% endfor %}
+{% for c in pg_clusters %}
 {% for i in range(1, n + 1) %}
-  postgres-{{ i }}:
-    image: reasonr-postgres:{{ reasonr_postgres.version }}
-    labels: {reasonr.image: "{{ pg_image.stdout | default('') }}"}
+  pg{{ c.major }}-{{ i }}:
+    image: reasonr-postgres:{{ c.major }}
+    labels: {reasonr.image: "{{ c.image }}"}
+{% if not c.active %}
+    # The cluster before a major update, kept stopped for a rollback.
+    profiles: [previous]
+{% endif %}
     restart: unless-stopped
     extra_hosts: {{ reasonr_extra_hosts | default([]) | to_json }}
     user: postgres
@@ -39,22 +45,25 @@ services:
     environment:
 {{ backup_env() }}
       PATRONICTL_CONFIG_FILE: /etc/patroni.yml
-    volumes: ["data-{{ i }}:/var/lib/postgresql", "./patroni-{{ i }}.yml:/etc/patroni.yml:ro", "./init:/init:ro"]
+    volumes: ["pg{{ c.major }}-data-{{ i }}:/var/lib/postgresql", "./patroni-{{ c.major }}-{{ i }}.yml:/etc/patroni.yml:ro", "./init:/init:ro"]
     # No depends_on: Compose hashes such a service apart from its container's
     # label, so it would look changed on every run; Patroni waits for etcd.
     healthcheck: {test: ["CMD", "python3", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8008/health')"], interval: 2s, retries: 150}
+{% endfor %}
 {% endfor %}
   proxy:
     image: haproxy:{{ reasonr_proxy_version | default('3.2') }}
     restart: unless-stopped
     ports: ["5432:5432"]
-    volumes: ["./haproxy.cfg:/usr/local/etc/haproxy/haproxy.cfg:ro"]
+    volumes: ["./proxy:/usr/local/etc/haproxy:ro"]
 volumes:
 {% for j in range(1, 4) %}
   etcd-{{ j }}: {}
 {% endfor %}
+{% for c in pg_clusters %}
 {% for i in range(1, n + 1) %}
-  data-{{ i }}: {}
+  pg{{ c.major }}-data-{{ i }}: {}
+{% endfor %}
 {% endfor %}
 {% else %}
   postgres:

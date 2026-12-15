@@ -1,0 +1,34 @@
+---
+# A cluster of the major m (compiler plan 0046): a leader and every member
+# streaming, then its changed members recreated — the replicas first, then
+# the leadership switched over to an updated one, the former leader last.
+- name: "pg{{ m }}: a leader, and every member streaming"
+  ansible.builtin.shell: |
+    for i in $(seq 1 150); do
+      l=$(docker compose -f /opt/reasonr/postgres/compose.yaml exec -T pg{{ m }}-1 /opt/patroni/bin/patronictl list -f json 2>/dev/null) || { sleep 2; continue; }
+      echo "$l" | python3 -c '
+    import json, sys
+    m = json.load(sys.stdin)
+    ok = any(x["Role"] == "Leader" and x["State"] == "running" for x in m) and all(x["Role"] == "Leader" or x["State"] == "streaming" for x in m) and len(m) == {{ reasonr_postgres.instances }}
+    sys.exit(0 if ok else 1)' && exit 0
+      sleep 2
+    done
+    exit 1
+  changed_when: false
+  become: true
+
+- name: "pg{{ m }}: the leader"
+  ansible.builtin.shell: >-
+    docker compose -f /opt/reasonr/postgres/compose.yaml exec -T pg{{ m }}-1 /opt/patroni/bin/patronictl list -f json
+    | python3 -c 'import json, sys; print([x["Member"] for x in json.load(sys.stdin) if x["Role"] == "Leader"][0])'
+  register: pg_leader
+  changed_when: false
+  become: true
+
+- name: "pg{{ m }}: the replicas' changes, one at a time"
+  ansible.builtin.include_tasks: replica.yml
+  loop: "{{ range(1, reasonr_postgres.instances + 1) | map('string') | map('regex_replace', '^', 'pg' ~ m ~ '-') | reject('equalto', pg_leader.stdout | trim) | list }}"
+  loop_control: {loop_var: member}
+
+- name: "pg{{ m }}: the leader's change, after a switchover"
+  ansible.builtin.include_tasks: leader.yml

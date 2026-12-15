@@ -65,30 +65,38 @@
       become: true
 
 - name: The running cluster's major version
+  when: reasonr_postgres.instances | default(1) | int == 1
   ansible.builtin.command: >-
-    docker exec reasonr-postgres-postgres-1{{ '-1' if reasonr_postgres.instances | default(1) | int > 1 else '' }}
+    docker exec reasonr-postgres-postgres-1
     psql -U reasonr -d reasonr -tAc "show server_version_num"
   register: pg_running
   failed_when: false
   changed_when: false
   become: true
 
+# In several instances, the serving cluster's major is kept on the host
+# (compiler plan 0046): during a major update two clusters run.
+- name: The serving cluster's major, in several instances
+  when: reasonr_postgres.instances | default(1) | int > 1
+  ansible.builtin.slurp:
+    src: /opt/reasonr/postgres/serving
+  register: pg_serving_file
+  failed_when: false
+  become: true
+
 - name: Its major
   ansible.builtin.set_fact:
-    pg_running_major: "{{ ((pg_running.stdout | trim | int) // 10000) | string if pg_running.rc == 0 and pg_running.stdout | trim else '' }}"
+    pg_running_major: >-
+      {{ (pg_serving_file.content | default('') | b64decode | trim) if reasonr_postgres.instances | default(1) | int > 1 else
+         (((pg_running.stdout | trim | int) // 10000) | string if pg_running.rc == 0 and pg_running.stdout | trim else '') }}
 
 - name: No major downgrade
   ansible.builtin.fail:
     msg: "PostgreSQL runs {{ pg_running_major }}, the environment says {{ reasonr_postgres.version }}: a cluster is not downgraded (to roll a major update back, restore from the backups)"
   when: pg_running_major != '' and pg_running_major | int > reasonr_postgres.version | int
 
-- name: No major update of several instances yet (compiler plan 0046, Z4)
-  ansible.builtin.fail:
-    msg: "PostgreSQL in several instances runs {{ pg_running_major }}: its major update by a cluster beside filled by logical replication is not made yet"
-  when: pg_running_major != '' and pg_running_major | int < reasonr_postgres.version | int and reasonr_postgres.instances | default(1) | int > 1
-
 - name: A major update (plan 0042 §6), pg_upgrade into a new cluster, the old one kept
-  when: pg_running_major != '' and pg_running_major | int < reasonr_postgres.version | int
+  when: pg_running_major != '' and pg_running_major | int < reasonr_postgres.version | int and reasonr_postgres.instances | default(1) | int == 1
   block:
     - name: The update's build context
       ansible.builtin.file:
@@ -136,6 +144,7 @@
         msg: "{{ pg_upgrade.stdout_lines | last }}"
 
 - name: The postgres's Compose project
+  when: reasonr_postgres.instances | default(1) | int == 1
   ansible.builtin.template:
     src: compose.yaml.j2
     dest: /opt/reasonr/postgres/compose.yaml

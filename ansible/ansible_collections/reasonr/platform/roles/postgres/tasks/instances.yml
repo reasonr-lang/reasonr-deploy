@@ -1,39 +1,100 @@
 ---
 # PostgreSQL in several instances under Patroni (compiler plan 0046): the
-# cluster made once, then updated without a stop — etcd a member at a
-# time, the replicas recreated, the leadership switched over to an
-# updated one, the former leader recreated last.
-- name: Patroni's configuration of each instance
-  ansible.builtin.template:
-    src: patroni.yml.j2
-    dest: /opt/reasonr/postgres/patroni-{{ i }}.yml
-    mode: "0644"   # read by the container's postgres
-  loop: "{{ range(1, reasonr_postgres.instances + 1) | list }}"
-  loop_control: {loop_var: i}
+# serving cluster updated without a stop — etcd a member at a time, the
+# replicas recreated, the leadership switched over to an updated one, the
+# former leader recreated last; a major update by the next major's cluster
+# beside it, filled by logical replication, the proxy then switched to it.
+- name: The majors
+  ansible.builtin.set_fact:
+    pg_want: "{{ reasonr_postgres.version | string }}"
+    pg_serving: "{{ pg_running_major if pg_running_major != '' else reasonr_postgres.version | string }}"
+
+- name: The cluster kept after a major update, for a rollback
+  ansible.builtin.slurp:
+    src: /opt/reasonr/postgres/previous
+  register: pg_previous_file
+  failed_when: false
   become: true
 
-- name: The databases made when the cluster is made
+- name: Its major, and whether this run updates the major
+  ansible.builtin.set_fact:
+    pg_previous: "{{ pg_previous_file.content | default('') | b64decode | trim }}"
+    pg_upgrading: "{{ pg_serving | int < pg_want | int }}"
+
+- name: The previous cluster removed, when asked (reasonr_postgres_drop_previous)
+  when: pg_previous != '' and reasonr_postgres_drop_previous | default(false) | bool
+  ansible.builtin.shell: |
+    f=/opt/reasonr/postgres/compose.yaml
+    docker compose -f $f --profile previous rm -sf {% for i in range(1, reasonr_postgres.instances + 1) %}pg{{ pg_previous }}-{{ i }} {% endfor %}
+    {% for i in range(1, reasonr_postgres.instances + 1) %}docker volume rm -f reasonr-postgres_pg{{ pg_previous }}-data-{{ i }}
+    {% endfor %}
+    rm -f /opt/reasonr/postgres/previous /opt/reasonr/postgres/patroni-{{ pg_previous }}-*.yml
+  become: true
+
+- name: Without it then
+  when: pg_previous != '' and reasonr_postgres_drop_previous | default(false) | bool
+  ansible.builtin.set_fact:
+    pg_previous: ""
+
+- name: The clusters' majors
+  ansible.builtin.set_fact:
+    pg_majors: "{{ ([pg_previous] if pg_previous not in ['', pg_serving, pg_want] else []) + [pg_serving] + ([pg_want] if pg_upgrading | bool else []) }}"
+
+- name: Each major's image id (an image built again recreates its members)
+  ansible.builtin.command: docker image inspect -f '{{ '{{' }} .Id {{ '}}' }}' reasonr-postgres:{{ item }}
+  loop: "{{ pg_majors }}"
+  register: pg_images
+  changed_when: false
+  check_mode: false
+  become: true
+
+- name: The clusters to place
+  ansible.builtin.set_fact:
+    pg_clusters: "{{ pg_clusters_json | from_json }}"
+  vars:
+    pg_clusters_json: >-
+      [{% for r in pg_images.results %}{"major": "{{ r.item }}", "image": "{{ r.stdout }}", "active": {{ (r.item != pg_previous) | lower }}}{{ "," if not loop.last else "" }}{% endfor %}]
+
+- name: Patroni's configuration of each member
+  ansible.builtin.template:
+    src: patroni.yml.j2
+    dest: /opt/reasonr/postgres/patroni-{{ item.0 }}-{{ item.1 }}.yml
+    mode: "0644"   # read by the container's postgres
+  loop: "{{ pg_majors | product(range(1, reasonr_postgres.instances + 1)) | list }}"
+  vars: {m: "{{ item.0 }}", i: "{{ item.1 }}"}
+  become: true
+
+- name: The databases made when a cluster is made
   ansible.builtin.copy:
     dest: /opt/reasonr/postgres/init/post-bootstrap.sh
     content: |
       #!/bin/sh
       # Patroni's post_bootstrap: the databases, on the new leader ($1 its URL).
       set -e
-      {% for db in ['reasonr'] + (reasonr_postgres.databases | default(['audit', 'keycloak'])) %}
+      {% for db in pg_databases %}
       psql "$1" -c "CREATE DATABASE {{ db }}"
       {% endfor %}
     mode: "0755"
+  vars:
+    pg_databases: "{{ ['reasonr'] + (reasonr_postgres.databases | default(['audit', 'keycloak'])) }}"
   become: true
 
-- name: The proxy
+- name: The postgres's Compose project
+  ansible.builtin.template:
+    src: compose.yaml.j2
+    dest: /opt/reasonr/postgres/compose.yaml
+    mode: "0640"
+  become: true
+
+- name: The proxy, before the serving cluster
   ansible.builtin.include_tasks: "{{ role_path }}/../balancer/tasks/proxy.yml"
   vars:
     part: postgres
     # Patroni's /primary answers 200 on the leader alone, at once after a
     # switchover: one check takes a member in or out.
-    proxy: {name: postgres, mode: tcp, port: 5432, check: /primary, check_port: 8008, inter: 500ms, fall: 1, rise: 1, servers: "{{ range(1, reasonr_postgres.instances + 1) | map('string') | map('regex_replace', '^', 'postgres-') | list }}"}
+    proxy: {name: postgres, mode: tcp, port: 5432, check: /primary, check_port: 8008, inter: 500ms, fall: 1, rise: 1, servers: "{{ range(1, reasonr_postgres.instances + 1) | map('string') | map('regex_replace', '^', 'pg' ~ pg_serving ~ '-') | list }}"}
 
-- name: The new instances up, none recreated
+- name: The new members up, none recreated
   community.docker.docker_compose_v2:
     project_src: /opt/reasonr/postgres
     state: present
@@ -49,33 +110,17 @@
   vars: {part: postgres, service: "etcd-{{ item }}"}
   loop: [1, 2, 3]
 
-- name: A leader, and every member streaming
-  ansible.builtin.shell: |
-    for i in $(seq 1 120); do
-      l=$(docker compose -f /opt/reasonr/postgres/compose.yaml exec -T postgres-1 /opt/patroni/bin/patronictl list -f json 2>/dev/null) || { sleep 2; continue; }
-      echo "$l" | python3 -c '
-    import json, sys
-    m = json.load(sys.stdin)
-    ok = any(x["Role"] == "Leader" and x["State"] == "running" for x in m) and all(x["Role"] == "Leader" or x["State"] == "streaming" for x in m) and len(m) == {{ reasonr_postgres.instances }}
-    sys.exit(0 if ok else 1)' && exit 0
-      sleep 2
-    done
-    exit 1
-  changed_when: false
+- name: The serving cluster
+  ansible.builtin.include_tasks: cluster.yml
+  vars: {m: "{{ pg_serving }}"}
+
+- name: A major update by logical replication
+  when: pg_upgrading | bool
+  ansible.builtin.include_tasks: upgrade-logical.yml
+
+- name: The serving major kept on the host
+  ansible.builtin.copy:
+    dest: /opt/reasonr/postgres/serving
+    content: "{{ pg_want }}\n"
+    mode: "0644"
   become: true
-
-- name: The leader
-  ansible.builtin.shell: >-
-    docker compose -f /opt/reasonr/postgres/compose.yaml exec -T postgres-1 /opt/patroni/bin/patronictl list -f json
-    | python3 -c 'import json, sys; print([x["Member"] for x in json.load(sys.stdin) if x["Role"] == "Leader"][0])'
-  register: pg_leader
-  changed_when: false
-  become: true
-
-- name: The replicas' changes, one at a time
-  ansible.builtin.include_tasks: replica.yml
-  loop: "{{ range(1, reasonr_postgres.instances + 1) | map('string') | map('regex_replace', '^', 'postgres-') | reject('equalto', pg_leader.stdout | trim) | list }}"
-  loop_control: {loop_var: member}
-
-- name: The leader's change, after a switchover
-  ansible.builtin.include_tasks: leader.yml
