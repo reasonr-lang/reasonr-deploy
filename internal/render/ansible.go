@@ -452,8 +452,8 @@ func Ansible(e *env.Environment, out string) ([]string, error) {
 		"mode":      e.Deploy,
 		"processes": procs,
 		"roles":     roles,
-		"config": string(config),
-		"model":  e.Path(e.Artifact.Model),
+		"config":    string(config),
+		"model":     e.Path(e.Artifact.Model),
 	}
 	mods, err := Modules(e.Path(e.Artifact.Model))
 	if err != nil {

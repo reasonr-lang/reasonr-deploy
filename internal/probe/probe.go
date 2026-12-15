@@ -1,0 +1,249 @@
+// Package probe measures an update's downtime (compiler plan 0046, Z0): it
+// sends the environment's real API a steady load while the update is
+// applied and counts what a user would see. A request is repeated as the
+// apps repeat it (a lost connection or 502–504, for about 6 s, a command
+// with its idempotency key); only a request that fails after that is a
+// failed action.
+package probe
+
+import (
+	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"net/url"
+	"os"
+	"slices"
+	"strings"
+	"sync"
+	"time"
+
+	"gopkg.in/yaml.v3"
+)
+
+// Config is a platform's probe (deploy/probe.yaml).
+type Config struct {
+	// URL is the environment's API: its app domain.
+	URL string `yaml:"url"`
+	// Token gets a bearer token by OAuth client credentials; nil — none.
+	Token *Token `yaml:"token"`
+	// Rate is the requests a second, spread over Requests in turn.
+	Rate float64 `yaml:"rate"`
+	// Requests are what a user does: {id} in a path or a body is a fresh
+	// UUID, {n} the request's number.
+	Requests []Request `yaml:"requests"`
+}
+
+// Token is OAuth's client credentials grant: the client's secret is in an
+// environment variable.
+type Token struct {
+	URL       string `yaml:"url"`
+	Client    string `yaml:"client"`
+	SecretEnv string `yaml:"secretEnv"`
+}
+
+// Request is one request of the load.
+type Request struct {
+	Method string `yaml:"method"`
+	Path   string `yaml:"path"`
+	Body   string `yaml:"body"`
+}
+
+// Load reads a probe's configuration.
+func Load(path string) (*Config, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return nil, err
+	}
+	var c Config
+	if err := yaml.Unmarshal(data, &c); err != nil {
+		return nil, fmt.Errorf("%s: %v", path, err)
+	}
+	if c.URL == "" || len(c.Requests) == 0 {
+		return nil, fmt.Errorf("%s: a probe needs its url and requests", path)
+	}
+	if c.Rate <= 0 {
+		c.Rate = 10
+	}
+	return &c, nil
+}
+
+// Waits are the waits between a request's attempts: the apps' (the
+// core's retryWaits).
+var Waits = []time.Duration{200 * time.Millisecond, 400 * time.Millisecond, 800 * time.Millisecond, 1600 * time.Millisecond, 3200 * time.Millisecond}
+
+// Report is what the probe saw.
+type Report struct {
+	Requests int `json:"requests"`
+	// Failed are the actions a user saw fail: after the apps' repeats.
+	Failed int `json:"failed"`
+	// Repeated are the requests that needed a repeat to pass.
+	Repeated int `json:"repeated"`
+	// P50 and P99 are the latencies of the actions, repeats included.
+	P50 time.Duration `json:"p50"`
+	P99 time.Duration `json:"p99"`
+	// Gap is the longest stretch without a request passing at once.
+	Gap time.Duration `json:"gap"`
+	// Errors are the failed actions' last errors, the first ten.
+	Errors []string `json:"errors,omitempty"`
+}
+
+// Passed reports whether the update had no downtime: no failed action and
+// p99 within the budget.
+func (r *Report) Passed(p99 time.Duration) bool { return r.Failed == 0 && r.P99 <= p99 }
+
+// Run sends the load until ctx ends.
+func Run(ctx context.Context, c *Config, client *http.Client) (*Report, error) {
+	if client == nil {
+		client = &http.Client{Timeout: 10 * time.Second}
+	}
+	tok := &tokens{cfg: c.Token, client: client}
+	var (
+		mu       sync.Mutex
+		rep      Report
+		lat      []time.Duration
+		lastOK   = time.Now()
+		wg       sync.WaitGroup
+		interval = time.Duration(float64(time.Second) / c.Rate)
+	)
+	tick := time.NewTicker(interval)
+	defer tick.Stop()
+	for n := 0; ; n++ {
+		select {
+		case <-ctx.Done():
+			wg.Wait()
+			slices.Sort(lat)
+			if len(lat) > 0 {
+				rep.P50 = lat[len(lat)/2]
+				rep.P99 = lat[min(len(lat)-1, len(lat)*99/100)]
+			}
+			if g := time.Since(lastOK); g > rep.Gap {
+				rep.Gap = g
+			}
+			return &rep, nil
+		case <-tick.C:
+		}
+		r := c.Requests[n%len(c.Requests)]
+		wg.Add(1)
+		go func(n int, r Request) {
+			defer wg.Done()
+			start := time.Now()
+			attempts, err := do(context.WithoutCancel(ctx), client, tok, c.URL, r, n)
+			took := time.Since(start)
+			mu.Lock()
+			defer mu.Unlock()
+			rep.Requests++
+			lat = append(lat, took)
+			switch {
+			case err != nil:
+				rep.Failed++
+				if len(rep.Errors) < 10 {
+					rep.Errors = append(rep.Errors, fmt.Sprintf("%s %s: %v", r.Method, r.Path, err))
+				}
+			case attempts > 1:
+				rep.Repeated++
+			default:
+				if g := start.Sub(lastOK); g > rep.Gap {
+					rep.Gap = g
+				}
+				if start.After(lastOK) {
+					lastOK = start
+				}
+			}
+		}(n, r)
+	}
+}
+
+// do sends one action as the apps do: repeated with its idempotency key.
+func do(ctx context.Context, client *http.Client, tok *tokens, base string, r Request, n int) (int, error) {
+	id := uuid()
+	expand := func(s string) string {
+		return strings.NewReplacer("{id}", id, "{n}", fmt.Sprint(n)).Replace(s)
+	}
+	key := uuid()
+	var last error
+	for attempt := 0; ; attempt++ {
+		req, err := http.NewRequestWithContext(ctx, r.Method, strings.TrimSuffix(base, "/")+expand(r.Path), strings.NewReader(expand(r.Body)))
+		if err != nil {
+			return attempt + 1, err
+		}
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Idempotency-Key", key)
+		if t, err := tok.get(ctx); err != nil {
+			last = err
+		} else {
+			if t != "" {
+				req.Header.Set("Authorization", "Bearer "+t)
+			}
+			resp, err := client.Do(req)
+			if err == nil {
+				body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+				resp.Body.Close()
+				switch {
+				case resp.StatusCode == 502 || resp.StatusCode == 503 || resp.StatusCode == 504:
+					last = fmt.Errorf("HTTP %d", resp.StatusCode)
+				case resp.StatusCode >= 500:
+					return attempt + 1, fmt.Errorf("HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
+				default:
+					return attempt + 1, nil // an answer, a business error included, is not downtime
+				}
+			} else {
+				last = err
+			}
+		}
+		if attempt >= len(Waits) {
+			return attempt + 1, last
+		}
+		time.Sleep(Waits[attempt])
+	}
+}
+
+type tokens struct {
+	cfg    *Token
+	client *http.Client
+	mu     sync.Mutex
+	value  string
+	until  time.Time
+}
+
+func (t *tokens) get(ctx context.Context) (string, error) {
+	if t.cfg == nil {
+		return "", nil
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.value != "" && time.Now().Before(t.until) {
+		return t.value, nil
+	}
+	form := url.Values{"grant_type": {"client_credentials"}, "client_id": {t.cfg.Client}, "client_secret": {os.Getenv(t.cfg.SecretEnv)}}
+	req, err := http.NewRequestWithContext(ctx, "POST", t.cfg.URL, strings.NewReader(form.Encode()))
+	if err != nil {
+		return "", err
+	}
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	resp, err := t.client.Do(req)
+	if err != nil {
+		return "", fmt.Errorf("token: %v", err)
+	}
+	defer resp.Body.Close()
+	var out struct {
+		Token   string `json:"access_token"`
+		Expires int    `json:"expires_in"`
+	}
+	if resp.StatusCode != 200 || json.NewDecoder(resp.Body).Decode(&out) != nil || out.Token == "" {
+		return "", fmt.Errorf("token: HTTP %d", resp.StatusCode)
+	}
+	t.value, t.until = out.Token, time.Now().Add(time.Duration(max(out.Expires-30, 10))*time.Second)
+	return t.value, nil
+}
+
+func uuid() string {
+	var b [16]byte
+	_, _ = rand.Read(b[:])
+	b[6], b[8] = b[6]&0x0f|0x40, b[8]&0x3f|0x80
+	h := hex.EncodeToString(b[:])
+	return h[:8] + "-" + h[8:12] + "-" + h[12:16] + "-" + h[16:20] + "-" + h[20:]
+}

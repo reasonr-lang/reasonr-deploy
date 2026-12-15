@@ -11,19 +11,24 @@
 package main
 
 import (
+	"context"
+	"encoding/json"
 	"flag"
 	"fmt"
 	"io"
 	"os"
 	"os/exec"
+	"os/signal"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/tycheg/reasonr-deploy/ci"
 	"github.com/tycheg/reasonr-deploy/internal/check"
 	"github.com/tycheg/reasonr-deploy/internal/env"
 	"github.com/tycheg/reasonr-deploy/internal/needs"
+	"github.com/tycheg/reasonr-deploy/internal/probe"
 	"github.com/tycheg/reasonr-deploy/internal/render"
 	"github.com/tycheg/reasonr-deploy/internal/restore"
 )
@@ -54,6 +59,8 @@ func run(args []string, stdout, stderr io.Writer) int {
 		return restoreCmd("restore", args[1:], stdout, stderr)
 	case "drill":
 		return restoreCmd("drill", args[1:], stdout, stderr)
+	case "probe":
+		return probeCmd(args[1:], stdout, stderr)
 	case "help", "-h", "--help":
 		usage(stdout)
 		return 0
@@ -77,6 +84,10 @@ func usage(w io.Writer) {
   image env      a Kubernetes environment's engine image: the artifact's
                  with the model and its modules (--tag, --registry,
                  --push)
+  probe          an update's downtime (compiler plan 0046): the load of
+                 deploy/probe.yaml on the environment's API until
+                 --duration or a signal, repeated as the apps repeat;
+                 exit 1 when an action failed or p99 passed --p99 (2s)
   restore env    the environment's backups restored into <env>-<into> beside
                  it, every store to one point (--to, the latest by default),
                  the forget journal replayed before any traffic
@@ -410,6 +421,40 @@ func secretsCmd(args []string, stdout, stderr io.Writer) int {
 	}
 	for _, f := range made {
 		fmt.Fprintln(stdout, f)
+	}
+	return 0
+}
+
+// probeCmd runs a probe while an update is applied, then prints its report
+// as JSON.
+func probeCmd(args []string, stdout, stderr io.Writer) int {
+	fs := flag.NewFlagSet("reasonr-deploy probe", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	config := fs.String("config", "deploy/probe.yaml", "the probe")
+	dur := fs.Duration("duration", time.Hour, "the longest run; a signal ends it sooner")
+	budget := fs.Duration("p99", 2*time.Second, "the latency budget during the update")
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+	c, err := probe.Load(*config)
+	if err != nil {
+		fmt.Fprintf(stderr, "reasonr-deploy: %v\n", err)
+		return 2
+	}
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	ctx, cancel := context.WithTimeout(ctx, *dur)
+	defer cancel()
+	rep, err := probe.Run(ctx, c, nil)
+	if err != nil {
+		fmt.Fprintf(stderr, "reasonr-deploy: %v\n", err)
+		return 2
+	}
+	out, _ := json.MarshalIndent(rep, "", "  ")
+	fmt.Fprintln(stdout, string(out))
+	if !rep.Passed(*budget) {
+		fmt.Fprintf(stderr, "reasonr-deploy probe: downtime — %d failed actions, p99 %s (budget %s)\n", rep.Failed, rep.P99, *budget)
+		return 1
 	}
 	return 0
 }
