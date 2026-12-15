@@ -46,19 +46,61 @@ cluster_addr = "http://vault-0.vault-internal:8201"
 `
 
 // vaultValues are the Vault chart's values: one server on raft.
-func vaultValues() map[string]any {
+func vaultValues(n int) map[string]any {
+	server := map[string]any{
+		"standalone":  map[string]any{"enabled": true, "config": vaultHCL},
+		"dataStorage": map[string]any{"enabled": true, "size": "1Gi"},
+		"service":     map[string]any{"port": Ports["vault"]},
+		// No Kubernetes auth: no binding of the cluster's to share.
+		"authDelegator": map[string]any{"enabled": false},
+	}
+	if n > 1 {
+		// A raft cluster of n pods (compiler plan 0046), each joining the
+		// others; updated a pod at a time, each unsealed again by the keeper
+		// (ready only then) before the next — the chart's OnDelete would
+		// leave a new version waiting for someone to delete the pods.
+		joins := ""
+		for i := range n {
+			joins += fmt.Sprintf("  retry_join {\n    leader_api_addr = \"http://vault-%d.vault-internal:%d\"\n  }\n", i, Ports["vault"])
+		}
+		server["standalone"] = map[string]any{"enabled": false}
+		server["ha"] = map[string]any{"enabled": true, "replicas": n, "raft": map[string]any{"enabled": true, "setNodeId": true,
+			"config": strings.Replace(vaultHAHCL, "  path = \"/vault/data\"\n", "  path = \"/vault/data\"\n"+joins, 1)}}
+		server["updateStrategyType"] = "RollingUpdate"
+		// Apart where the cluster has nodes enough; on one node (a local
+		// cluster) together rather than pending.
+		server["affinity"] = `podAntiAffinity:
+  preferredDuringSchedulingIgnoredDuringExecution:
+    - weight: 100
+      podAffinityTerm:
+        labelSelector:
+          matchLabels:
+            app.kubernetes.io/name: vault
+            component: server
+        topologyKey: kubernetes.io/hostname
+`
+	}
 	return map[string]any{
 		"fullnameOverride": "vault",
-		"server": map[string]any{
-			"standalone":  map[string]any{"enabled": true, "config": vaultHCL},
-			"dataStorage": map[string]any{"enabled": true, "size": "1Gi"},
-			"service":     map[string]any{"port": Ports["vault"]},
-			// No Kubernetes auth: no binding of the cluster's to share.
-			"authDelegator": map[string]any{"enabled": false},
-		},
-		"injector": map[string]any{"enabled": false},
+		"server":           server,
+		"injector":         map[string]any{"enabled": false},
 	}
 }
+
+// vaultHAHCL is a raft member's configuration: its own addresses by the
+// chart's (the pod's name, the headless Service vault-internal).
+const vaultHAHCL = `ui = false
+disable_mlock = true
+listener "tcp" {
+  address = "[::]:8200"
+  cluster_address = "[::]:8201"
+  tls_disable = 1
+}
+storage "raft" {
+  path = "/vault/data"
+}
+service_registration "kubernetes" {}
+`
 
 // keeperScript keeps Vault initialised, unsealed and set up as the compose
 // way's role does: the transit engine, the KMS's key and policy, the
@@ -71,13 +113,17 @@ func vaultValues() map[string]any {
 const keeperScript = `#!/bin/bash
 set -u
 V=http://vault:8200
+# The members to unseal, the first initialised: the Service alone, or each
+# pod of a raft cluster (compiler plan 0046).
+M=${MEMBERS:-$V}
+F=${M%% *}
 secret() { kubectl get secret "$1" -o jsonpath="{.data.$2}" 2>/dev/null | base64 -d; }
 call() { curl -fsS -H "X-Vault-Token: $1" "${@:2}"; }
 configured=0
 renewed=0
 while true; do
   sleep 3
-  st=$(curl -fsS "$V/v1/sys/seal-status") || continue
+  st=$(curl -fsS "$F/v1/sys/seal-status") || continue
   if [ "$(jq -r .initialized <<<"$st")" = false ]; then
     if [ -n "${RESTORE:-}" ]; then
       # A restore: the snapshot fetched first (latest: the newest), so a
@@ -89,14 +135,14 @@ while true; do
       fi
       [ -n "$snap" ] && aws --endpoint-url "$S3" s3 cp --quiet "s3://$BUCKET/$snap" /tmp/vault.snap || { echo "vault: no snapshot yet"; continue; }
     fi
-    init=$(curl -fsS -X PUT "$V/v1/sys/init" -d '{"secret_shares":1,"secret_threshold":1}') || continue
+    init=$(curl -fsS -X PUT "$F/v1/sys/init" -d '{"secret_shares":1,"secret_threshold":1}') || continue
     key=$(jq -r '.keys_base64[0]' <<<"$init")
     root=$(jq -r .root_token <<<"$init")
     if [ -n "${RESTORE:-}" ]; then
       # The new Vault takes the snapshot, then the keys it was made with.
-      curl -fsS -X PUT "$V/v1/sys/unseal" -d "{\"key\":\"$key\"}" >/dev/null
-      until call "$root" "$V/v1/sys/leader" | jq -e .is_self >/dev/null; do sleep 2; done
-      call "$root" -X POST --data-binary @/tmp/vault.snap "$V/v1/sys/storage/raft/snapshot-force" || exit 1
+      curl -fsS -X PUT "$F/v1/sys/unseal" -d "{\"key\":\"$key\"}" >/dev/null
+      until call "$root" "$F/v1/sys/leader" | jq -e .is_self >/dev/null; do sleep 2; done
+      call "$root" -X POST --data-binary @/tmp/vault.snap "$F/v1/sys/storage/raft/snapshot-force" || exit 1
       echo "vault: restored from $snap"
     else
       kubectl create secret generic vault-keys --from-literal=unseal="$key" --from-literal=root="$root" || exit 1
@@ -104,10 +150,16 @@ while true; do
     fi
     continue
   fi
-  if [ "$(jq -r .sealed <<<"$st")" = true ]; then
-    key=$(secret vault-keys unseal) && curl -fsS -X PUT "$V/v1/sys/unseal" -d "{\"key\":\"$key\"}" >/dev/null && echo "vault: unsealed"
-    continue
-  fi
+  # Every member unsealed, a pod restarted by an update too; one not
+  # joined yet (not initialised) is left to its retry_join.
+  sealed=0
+  for m in $M; do
+    s=$(curl -fsS "$m/v1/sys/seal-status") || { sealed=1; continue; }
+    [ "$(jq -r .initialized <<<"$s")" = true ] && [ "$(jq -r .sealed <<<"$s")" = true ] || continue
+    key=$(secret vault-keys unseal) && curl -fsS -X PUT "$m/v1/sys/unseal" -d "{\"key\":\"$key\"}" >/dev/null && echo "vault: $m unsealed"
+    sealed=1
+  done
+  [ "$(jq -r .sealed <<<"$st")" = true ] && continue
   root=$(secret vault-keys root) || continue
   if [ $configured = 0 ]; then
     call "$root" -X POST "$V/v1/sys/mounts/transit" -d '{"type":"transit"}' >/dev/null 2>&1
@@ -160,10 +212,17 @@ func s3Env() []any {
 
 // vaultKeeper is the keeper's ServiceAccount, its Role (the namespace's
 // Secrets), the script and its Deployment.
-func vaultKeeper(meta func(string, int) map[string]any, key, restore string) []any {
+func vaultKeeper(meta func(string, int) map[string]any, key, restore string, n int) []any {
 	envs := append(s3Env(),
 		map[string]any{"name": "VAULT_TOKEN", "valueFrom": secretRef("vault-token")},
 		map[string]any{"name": "KEY", "value": key})
+	if n > 1 {
+		var members []string
+		for i := range n {
+			members = append(members, fmt.Sprintf("http://vault-%d.vault-internal:%d", i, Ports["vault"]))
+		}
+		envs = append(envs, map[string]any{"name": "MEMBERS", "value": strings.Join(members, " ")})
+	}
 	if restore != "" {
 		envs = append(envs, map[string]any{"name": "RESTORE", "value": restore})
 	}

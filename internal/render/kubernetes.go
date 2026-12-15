@@ -141,7 +141,7 @@ func Kubernetes(e *env.Environment, out string, g GitOps) ([]string, error) {
 	}
 	if d := e.Dependencies["vault"]; d != nil && d.Placement == env.Kubernetes {
 		apps = append(apps, app("vault", ns, -1, map[string]any{"repoURL": "https://helm.releases.hashicorp.com", "chart": "vault", "targetRevision": vaultChart,
-			"helm": map[string]any{"valuesObject": vaultValues()}}))
+			"helm": map[string]any{"valuesObject": vaultValues(max(d.Instances, 1))}}))
 	}
 	apps = append(apps, app("environment", ns, 0, map[string]any{"repoURL": g.Repo, "targetRevision": revision, "path": path("env")}, "SkipDryRunOnMissingResource=true"))
 	for i, a := range apps {
@@ -204,7 +204,11 @@ func Kubernetes(e *env.Environment, out string, g GitOps) ([]string, error) {
 	backedUp := s3Here && g.Preview == "" && g.Restore == nil
 	if d := e.Dependencies["postgres"]; d != nil && d.Placement == env.Kubernetes {
 		spec := map[string]any{
-			"instances": 1,
+			// Several: the operator updates the replicas first, then switches
+			// the primary over to an updated one (compiler plan 0046), rather
+			// than restarting it in place.
+			"instances":           max(d.Instances, 1),
+			"primaryUpdateMethod": "switchover",
 			// CloudNativePG's image of the major version (from 19 only the
 			// suffixed tags): the system one, on Debian trixie, has Barman
 			// Cloud, which its backups and its recovery run.
@@ -243,21 +247,41 @@ func Kubernetes(e *env.Environment, out string, g GitOps) ([]string, error) {
 	}
 	if d := e.Dependencies["s3"]; d != nil && d.Placement == env.Kubernetes {
 		// First: the backups' bucket and the cluster's WAL archive are on it.
-		sts := map[string]any{"apiVersion": "apps/v1", "kind": "StatefulSet", "metadata": meta("s3", -2),
-			"spec": map[string]any{"serviceName": "s3", "replicas": 1, "selector": map[string]any{"matchLabels": map[string]any{"app": "s3"}},
-				"template": map[string]any{"metadata": map[string]any{"labels": map[string]any{"app": "s3"}},
-					"spec": map[string]any{"containers": []any{map[string]any{"name": "rustfs", "image": "rustfs/rustfs:" + d.Version,
-						"args": []any{"/data"},
-						"env": []any{
-							map[string]any{"name": "RUSTFS_ACCESS_KEY", "valueFrom": secretRef("s3-access-key")},
-							map[string]any{"name": "RUSTFS_SECRET_KEY", "valueFrom": secretRef("s3-secret-key")},
-							map[string]any{"name": "RUSTFS_ADDRESS", "value": fmt.Sprintf(":%d", Ports["s3"])},
-						},
-						"ports":        []any{map[string]any{"containerPort": Ports["s3"]}},
-						"volumeMounts": []any{map[string]any{"name": "data", "mountPath": "/data"}}}}}},
-				"volumeClaimTemplates": []any{map[string]any{"metadata": map[string]any{"name": "data"},
-					"spec": map[string]any{"accessModes": []any{"ReadWriteOnce"}, "resources": map[string]any{"requests": map[string]any{"storage": "2Gi"}}}}}}}
-		if err := write("env/20-s3.yaml", sts, alias("s3", Ports["s3"], map[string]any{"app": "s3"}, -2)); err != nil {
+		n := max(d.Instances, 1)
+		envs := []any{
+			map[string]any{"name": "RUSTFS_ACCESS_KEY", "valueFrom": secretRef("s3-access-key")},
+			map[string]any{"name": "RUSTFS_SECRET_KEY", "valueFrom": secretRef("s3-secret-key")},
+			map[string]any{"name": "RUSTFS_ADDRESS", "value": fmt.Sprintf(":%d", Ports["s3"])},
+		}
+		c := map[string]any{"name": "rustfs", "image": "rustfs/rustfs:" + d.Version, "args": []any{"/data"}, "env": envs,
+			"ports":          []any{map[string]any{"containerPort": Ports["s3"]}},
+			"readinessProbe": map[string]any{"httpGet": map[string]any{"path": "/health/ready", "port": Ports["s3"]}, "periodSeconds": 2},
+			"volumeMounts":   []any{map[string]any{"name": "data", "mountPath": "/data"}}}
+		spec := map[string]any{"serviceName": "s3", "replicas": n, "selector": map[string]any{"matchLabels": map[string]any{"app": "s3"}},
+			"template": map[string]any{"metadata": map[string]any{"labels": map[string]any{"app": "s3"}},
+				"spec": map[string]any{"containers": []any{c}}},
+			"volumeClaimTemplates": []any{map[string]any{"metadata": map[string]any{"name": "data"},
+				"spec": map[string]any{"accessModes": []any{"ReadWriteOnce"}, "resources": map[string]any{"requests": map[string]any{"storage": "2Gi"}}}}}}
+		docs := []any{}
+		if n > 1 {
+			// One distributed store of n pods, a drive each (compiler plan
+			// 0046): they find each other by the headless Service's names,
+			// start together (its quorum) and update one at a time.
+			delete(c, "args")
+			c["env"] = append(envs, map[string]any{"name": "RUSTFS_VOLUMES",
+				"value": fmt.Sprintf("http://s3-{0...%d}.s3-members.%s.svc.cluster.local:%d/data", n-1, ns, Ports["s3"])})
+			spec["serviceName"] = "s3-members"
+			spec["podManagementPolicy"] = "Parallel"
+			docs = append(docs,
+				map[string]any{"apiVersion": "v1", "kind": "Service", "metadata": meta("s3-members", -2),
+					"spec": map[string]any{"clusterIP": "None", "publishNotReadyAddresses": true, "selector": map[string]any{"app": "s3"},
+						"ports": []any{map[string]any{"name": "s3", "port": Ports["s3"]}}}},
+				map[string]any{"apiVersion": "policy/v1", "kind": "PodDisruptionBudget", "metadata": meta("s3", -2),
+					"spec": map[string]any{"maxUnavailable": 1, "selector": map[string]any{"matchLabels": map[string]any{"app": "s3"}}}})
+		}
+		sts := map[string]any{"apiVersion": "apps/v1", "kind": "StatefulSet", "metadata": meta("s3", -2), "spec": spec}
+		docs = append(docs, sts, alias("s3", Ports["s3"], map[string]any{"app": "s3"}, -2))
+		if err := write("env/20-s3.yaml", docs...); err != nil {
 			return nil, err
 		}
 	}
@@ -273,7 +297,7 @@ func Kubernetes(e *env.Environment, out string, g GitOps) ([]string, error) {
 			map[string]any{"apiVersion": "k8s.keycloak.org/v2alpha1", "kind": "Keycloak", "metadata": meta("keycloak", 1),
 				// The stock image of the version: the operator takes an image
 				// it is given for one built already, unless told it is not.
-				"spec": map[string]any{"instances": 1, "image": "quay.io/keycloak/keycloak:" + d.Version, "startOptimized": false,
+				"spec": map[string]any{"instances": max(d.Instances, 1), "image": "quay.io/keycloak/keycloak:" + d.Version, "startOptimized": false,
 					"db":       keycloakDB(e),
 					"http":     map[string]any{"httpEnabled": true, "httpPort": Ports["keycloak"]},
 					"hostname": map[string]any{"hostname": e.Domains.SSO, "strict": false},
@@ -422,7 +446,7 @@ func Kubernetes(e *env.Environment, out string, g GitOps) ([]string, error) {
 		if g.Restore != nil {
 			restore = "latest"
 		}
-		keeper := vaultKeeper(meta, kmsKey(config), restore)
+		keeper := vaultKeeper(meta, kmsKey(config), restore, max(d.Instances, 1))
 		if g.Restore != nil {
 			dep := keeper[len(keeper)-1].(map[string]any)
 			c := dep["spec"].(map[string]any)["template"].(map[string]any)["spec"].(map[string]any)["containers"].([]any)[0].(map[string]any)

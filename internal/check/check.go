@@ -142,13 +142,13 @@ func Environment(e *env.Environment, manifest string) []Problem {
 			}
 			if d.Instances > 1 {
 				switch min, ok := env.MinInstances[name]; {
-				case d.Placement != env.Compose:
-					errf("dependencies.%s: instances are Compose's; on hosts each host runs one", name)
+				case d.Placement != env.Compose && d.Placement != env.Kubernetes:
+					errf("dependencies.%s: instances are Compose's and Kubernetes'; on hosts each host runs one", name)
 				case !ok:
-					errf("dependencies.%s: no several instances of it in Compose yet", name)
+					errf("dependencies.%s: no several instances of it yet", name)
 				case d.Instances < min:
 					errf("dependencies.%s: %d instances: at least %d", name, d.Instances, min)
-				case len(d.Hosts) != 1:
+				case d.Placement == env.Compose && len(d.Hosts) != 1:
 					errf("dependencies.%s: several instances run on one host", name)
 				}
 			}

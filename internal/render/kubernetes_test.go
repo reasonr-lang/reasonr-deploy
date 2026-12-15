@@ -232,3 +232,46 @@ func TestKubernetesHosted(t *testing.T) {
 		t.Errorf("no backups in the hosts' playbook:\n%s", site)
 	}
 }
+
+// Dependencies in several instances (compiler plan 0046): CloudNativePG
+// switches its primary over, RustFS is one store of n pods, Vault a raft
+// cluster updated a pod at a time with every pod unsealed by the keeper.
+func TestKubernetesInstances(t *testing.T) {
+	e, err := env.Load("../check/testdata/platform", "staging-k8s")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, n := range map[string]int{"postgres": 2, "s3": 3, "vault": 3, "keycloak": 2} {
+		if d := e.Dependencies[name]; d != nil {
+			d.Instances = n
+		}
+	}
+	out := t.TempDir()
+	if _, err := Kubernetes(e, out, GitOps{Repo: "https://git.example.com/acme/gitops", Path: "k8s"}); err != nil {
+		t.Fatal(err)
+	}
+	read := func(f string) string { b, _ := os.ReadFile(filepath.Join(out, f)); return string(b) }
+	for f, wants := range map[string][]string{
+		"env/10-postgres.yaml": {"instances: 2", "primaryUpdateMethod: switchover"},
+		"env/20-s3.yaml":       {"replicas: 3", "podManagementPolicy: Parallel", "http://s3-{0...2}.s3-members.reasonr-staging-k8s.svc.cluster.local:9000/data", "clusterIP: None", "kind: PodDisruptionBudget"},
+		"env/30-keycloak.yaml": {"instances: 2"},
+		"env/05-vault.yaml":    {"name: MEMBERS", "http://vault-0.vault-internal:8200 http://vault-1.vault-internal:8200 http://vault-2.vault-internal:8200"},
+	} {
+		got := read(f)
+		for _, w := range wants {
+			if !strings.Contains(got, w) {
+				t.Errorf("%s: no %q:\n%s", f, w, got)
+			}
+		}
+	}
+	apps, _ := filepath.Glob(filepath.Join(out, "apps/*vault*"))
+	if len(apps) == 0 {
+		t.Fatal("no Vault application")
+	}
+	v, _ := os.ReadFile(apps[0])
+	for _, w := range []string{"replicas: 3", "updateStrategyType: RollingUpdate", `leader_api_addr = "http://vault-2.vault-internal:8200"`} {
+		if !strings.Contains(string(v), w) {
+			t.Errorf("the Vault application: no %q:\n%s", w, v)
+		}
+	}
+}

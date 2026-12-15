@@ -133,10 +133,11 @@ type Dependency struct {
 	// Realms are Keycloak's realms made from the model (reasonr-auth
 	// realm), relative to the platform.
 	Realms []string `yaml:"realms"`
-	// Instances are its instances in Compose, on its host (compiler plan
-	// 0046): 0 or 1 — one, updated with a stop; several — no single point
-	// of failure, updated one instance at a time behind a proxy in its
-	// project (PostgreSQL: Patroni with its etcd; Vault: raft).
+	// Instances are its instances in Compose (on its host) or Kubernetes
+	// (compiler plan 0046): 0 or 1 — one, updated with a stop; several — no
+	// single point of failure, updated one instance at a time (Compose: a
+	// proxy in its project, PostgreSQL by Patroni with its etcd;
+	// Kubernetes: CloudNativePG's switchover, StatefulSets; Vault: raft).
 	Instances int `yaml:"instances"`
 }
 
