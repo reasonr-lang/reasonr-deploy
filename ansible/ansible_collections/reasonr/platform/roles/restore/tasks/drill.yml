@@ -1,0 +1,34 @@
+---
+# The drill's end: Vault's latest snapshot restored into a scratch Vault,
+# unsealed with the environment's keys, its KMS key read; then everything
+# made deleted.
+- name: The keys on the controller
+  ansible.builtin.set_fact:
+    vault_keys_data: "{{ lookup('ansible.builtin.file', playbook_dir + '/vault-keys.json') | from_json }}"
+
+- name: The Vault's check's script
+  ansible.builtin.template:
+    src: vault.sh.j2
+    dest: "{{ restore_dir }}/vault.sh"
+    mode: "0700"
+  become: true
+
+- name: Vault's latest snapshot into a scratch Vault
+  ansible.builtin.command: sh {{ restore_dir }}/vault.sh
+  register: vault_drill
+  become: true
+
+- name: Vault's check
+  ansible.builtin.debug:
+    msg: "{{ vault_drill.stdout_lines | last }}"
+
+- name: The drill's environment deleted
+  ansible.builtin.shell: >-
+    docker rm -f {{ restore_project }}-vault;
+    docker compose -p {{ restore_project }} down -v;
+    docker volume rm -f {{ restore_project }}_pg;
+    rm -rf {{ restore_dir }}
+  args:
+    chdir: /opt/reasonr
+  changed_when: true
+  become: true

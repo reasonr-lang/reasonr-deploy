@@ -1,0 +1,13 @@
+#!/bin/sh
+# {{ ansible_managed }}
+# Vault's raft snapshot to the bucket.
+set -eu
+f=/opt/reasonr/backup/out/vault-$(date -u +%Y-%m-%dT%H%M%SZ).snap
+curl -fsS -H "X-Vault-Token: $(cat /opt/reasonr/vault/snapshot-token)" http://127.0.0.1:8200/v1/sys/storage/raft/snapshot -o "$f"
+set -a; . /opt/reasonr/backup/s3.env; set +a
+{% if backup_systemd %}
+{{ backup_python }} {{ backup_scripts }}/upload.py vault "$f"
+{% else %}
+{{ backup_python }} {{ backup_scripts }}/upload.py vault "/out/$(basename "$f")"
+{% endif %}
+rm -f "$f"

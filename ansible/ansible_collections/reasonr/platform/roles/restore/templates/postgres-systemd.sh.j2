@@ -1,0 +1,26 @@
+#!/bin/sh
+# {{ ansible_managed }}
+# PostgreSQL's base backup before the point (TO; "" — the newest) into a
+# cluster beside the environment's, its WAL fetched to the point as it
+# recovers; run as postgres, whose ~/.aws/credentials the postgres role
+# wrote for the WAL's archive.
+set -eu
+S3_ENDPOINT=http://{{ reasonr_connections['s3'] }}
+export TO={{ reasonr_restore.to | quote }}
+d={{ restore_pgdata }}
+B=/opt/reasonr/barman/bin
+id=$($B/barman-cloud-backup-list --endpoint-url "$S3_ENDPOINT" --format json s3://backups/postgres pg{{ reasonr_postgres.version }} | $B/python {{ restore_dir }}/pick.py)
+[ -n "$id" ] || { echo "no base backup before the point"; exit 1; }
+$B/barman-cloud-restore --endpoint-url "$S3_ENDPOINT" s3://backups/postgres pg{{ reasonr_postgres.version }} "$id" "$d"
+# Patroni's postgresql.conf holds the cluster's settings and includes the
+# host's base configuration, which names the environment's own data
+# directory and files: the cluster beside does without it.
+sed -i "/^include/d" "$d/postgresql.conf"
+{
+  echo "restore_command = '$B/barman-cloud-wal-restore --endpoint-url $S3_ENDPOINT s3://backups/postgres pg{{ reasonr_postgres.version }} %f %p'"
+  echo "recovery_target_action = 'promote'"
+  [ -z "$TO" ] || echo "recovery_target_time = '$(echo "$TO" | sed 's/T/ /; s/Z$/+00/')'"
+} >> "$d/postgresql.auto.conf"
+touch "$d/recovery.signal"
+chmod 700 "$d"
+echo "restored $id"

@@ -24,6 +24,31 @@ type GitOps struct {
 	// renamed <env>-<preview> in its own namespace, sharing the cluster's
 	// operators with the environment (CloudNativePG is cluster-wide).
 	Preview string
+	// Restore makes the environment from another one's backups (a drill,
+	// or a restore beside it): PostgreSQL recovered from its base backup
+	// and WAL to To (RFC 3339; "" — the latest), Vault from its latest
+	// snapshot. It takes no backups of its own.
+	Restore *Restore
+	// Hold keeps the engine's Deployments at no replicas: a restore holds
+	// the traffic until the forget journal is replayed (§8, rule 2).
+	Hold bool
+	// Endpoints is the file the parts on hosts' EndpointSlices go to:
+	// Argo CD leaves EndpointSlices out (its default resource.exclusions),
+	// so they are applied beside the GitOps repository (kubectl apply);
+	// "" — endpoints.yaml in the output, out of the Applications' paths.
+	Endpoints string
+}
+
+// Restore names the environment whose backups an environment is made from.
+type Restore struct {
+	From string // the environment backed up: its namespace's S3 holds them
+	To   string
+	// Since, JournalEnv and Tenants are the plan's (internal/restore): the
+	// forget journal is replayed from Since, read through JournalEnv at the
+	// environment backed up; then every tenant is verified.
+	Since      string
+	JournalEnv string
+	Tenants    []string
 }
 
 // The operators' versions (plan 0042 §6): the charts and manifests Argo
@@ -72,7 +97,10 @@ func Kubernetes(e *env.Environment, out string, g GitOps) ([]string, error) {
 			}
 			b.Write(data)
 		}
-		file := filepath.Join(out, name)
+		file := name
+		if !filepath.IsAbs(file) {
+			file = filepath.Join(out, name)
+		}
 		if err := os.MkdirAll(filepath.Dir(file), 0o755); err != nil {
 			return err
 		}
@@ -113,16 +141,7 @@ func Kubernetes(e *env.Environment, out string, g GitOps) ([]string, error) {
 	}
 	if d := e.Dependencies["vault"]; d != nil && d.Placement == env.Kubernetes {
 		apps = append(apps, app("vault", ns, -1, map[string]any{"repoURL": "https://helm.releases.hashicorp.com", "chart": "vault", "targetRevision": vaultChart,
-			"helm": map[string]any{"valuesObject": map[string]any{
-				"fullnameOverride": "vault",
-				// The root token is the environment's secret, out of the repository:
-				// the variable after the chart's own wins.
-				// No Kubernetes auth: no binding of the cluster's to share.
-				"server": map[string]any{"dev": map[string]any{"enabled": true}, "service": map[string]any{"port": Ports["vault"]},
-					"authDelegator":              map[string]any{"enabled": false},
-					"extraSecretEnvironmentVars": []any{map[string]any{"envName": "VAULT_DEV_ROOT_TOKEN_ID", "secretName": "reasonr-secrets", "secretKey": "vault-token"}}},
-				"injector": map[string]any{"enabled": false},
-			}}}))
+			"helm": map[string]any{"valuesObject": vaultValues()}}))
 	}
 	apps = append(apps, app("environment", ns, 0, map[string]any{"repoURL": g.Repo, "targetRevision": revision, "path": path("env")}, "SkipDryRunOnMissingResource=true"))
 	for i, a := range apps {
@@ -135,24 +154,86 @@ func Kubernetes(e *env.Environment, out string, g GitOps) ([]string, error) {
 	meta := func(name string, wave int) map[string]any {
 		return map[string]any{"name": name, "namespace": ns, "annotations": map[string]any{"argocd.argoproj.io/sync-wave": strconv.Itoa(wave)}}
 	}
-	alias := func(name string, port int, selector map[string]any) map[string]any {
-		return map[string]any{"apiVersion": "v1", "kind": "Service", "metadata": meta(name, 0),
+	alias := func(name string, port int, selector map[string]any, wave ...int) map[string]any {
+		return map[string]any{"apiVersion": "v1", "kind": "Service", "metadata": meta(name, append(wave, 0)[0]),
 			"spec": map[string]any{"selector": selector, "ports": []any{map[string]any{"name": name, "port": port, "targetPort": port}}}}
 	}
+	// The parts on hosts (Compose, Linux services: a combination like C2):
+	// a Service without a selector by the name the configuration reaches
+	// each by, its endpoint the host as the cluster reaches it.
+	var hosted, endpoints []any
+	for _, name := range e.Names() {
+		d := e.Dependencies[name]
+		if (d.Placement != env.Systemd && d.Placement != env.Compose) || len(d.Hosts) == 0 || e.Inventory == nil {
+			continue
+		}
+		svc := func(svcName, host string) {
+			h := e.Inventory.Hosts[host]
+			addr, port := h.Address, Ports[name]
+			if r := h.Reach; r != nil {
+				addr = cmpOr(r.Address, addr)
+				if p, ok := r.Ports[Ports[name]]; ok {
+					port = p
+				}
+			}
+			hosted = append(hosted,
+				map[string]any{"apiVersion": "v1", "kind": "Service", "metadata": meta(svcName, -2),
+					"spec": map[string]any{"ports": []any{map[string]any{"name": name, "port": Ports[name], "targetPort": port}}}})
+			endpoints = append(endpoints,
+				map[string]any{"apiVersion": "discovery.k8s.io/v1", "kind": "EndpointSlice", "addressType": "IPv4",
+					"metadata":  map[string]any{"name": svcName, "namespace": ns, "labels": map[string]any{"kubernetes.io/service-name": svcName}},
+					"endpoints": []any{map[string]any{"addresses": []any{addr}}},
+					"ports":     []any{map[string]any{"name": name, "port": port, "protocol": "TCP"}}})
+		}
+		svc(name, d.Hosts[0])
+		if len(d.Hosts) > 1 {
+			for i, h := range d.Hosts {
+				svc(fmt.Sprintf("%s-%d", name, i+1), h)
+			}
+		}
+	}
+	if len(hosted) > 0 {
+		if err := write("env/01-hosted.yaml", hosted...); err != nil {
+			return nil, err
+		}
+		if err := write(cmpOr(g.Endpoints, "endpoints.yaml"), endpoints...); err != nil {
+			return nil, err
+		}
+	}
+	s3Here := e.Dependencies["s3"] != nil && e.Dependencies["s3"].Placement == env.Kubernetes
+	backedUp := s3Here && g.Preview == "" && g.Restore == nil
 	if d := e.Dependencies["postgres"]; d != nil && d.Placement == env.Kubernetes {
+		spec := map[string]any{
+			"instances": 1,
+			// CloudNativePG's image of the major version (from 19 only the
+			// suffixed tags): the system one, on Debian trixie, has Barman
+			// Cloud, which its backups and its recovery run.
+			"imageName": "ghcr.io/cloudnative-pg/postgresql:" + d.Version + "-system-trixie",
+			"storage":   map[string]any{"size": "2Gi"},
+			"bootstrap": map[string]any{"initdb": map[string]any{"database": "reasonr", "owner": "reasonr",
+				"secret": map[string]any{"name": "postgres-reasonr"},
+				// The audit store and Keycloak's database, beside the engine's.
+				"postInitSQL": []any{"CREATE DATABASE audit OWNER reasonr", "CREATE DATABASE keycloak OWNER reasonr"}}},
+		}
+		if backedUp {
+			spec["backup"] = postgresBackup(d.Version)
+		}
+		if r := g.Restore; r != nil {
+			// Recovered from the other environment's base backup and WAL, to
+			// To or to the latest; its users and databases are the backup's.
+			recovery := map[string]any{"source": "origin", "database": "reasonr", "owner": "reasonr", "secret": map[string]any{"name": "postgres-reasonr"}}
+			if r.To != "" {
+				recovery["recoveryTarget"] = map[string]any{"targetTime": r.To}
+			}
+			spec["bootstrap"] = map[string]any{"recovery": recovery}
+			origin := postgresBackup(d.Version)["barmanObjectStore"].(map[string]any)
+			origin["endpointURL"] = fmt.Sprintf("http://s3.reasonr-%s.svc.cluster.local:%d", r.From, Ports["s3"])
+			delete(origin, "wal")
+			delete(origin, "data")
+			spec["externalClusters"] = []any{map[string]any{"name": "origin", "barmanObjectStore": origin}}
+		}
 		docs := []any{
-			map[string]any{"apiVersion": "postgresql.cnpg.io/v1", "kind": "Cluster", "metadata": meta("postgres", 0),
-				"spec": map[string]any{
-					"instances": 1,
-					// CloudNativePG's image of the major version (from 19 only the
-					// suffixed tags: the standard image on Debian trixie).
-					"imageName": "ghcr.io/cloudnative-pg/postgresql:" + d.Version + "-standard-trixie",
-					"storage":   map[string]any{"size": "2Gi"},
-					"bootstrap": map[string]any{"initdb": map[string]any{"database": "reasonr", "owner": "reasonr",
-						"secret": map[string]any{"name": "postgres-reasonr"},
-						// The audit store and Keycloak's database, beside the engine's.
-						"postInitSQL": []any{"CREATE DATABASE audit OWNER reasonr", "CREATE DATABASE keycloak OWNER reasonr"}}},
-				}},
+			map[string]any{"apiVersion": "postgresql.cnpg.io/v1", "kind": "Cluster", "metadata": meta("postgres", 0), "spec": spec},
 			// The engine's configuration reaches it as postgres:5432, as in the other ways.
 			alias("postgres", Ports["postgres"], map[string]any{"cnpg.io/cluster": "postgres", "cnpg.io/instanceRole": "primary"}),
 		}
@@ -161,7 +242,8 @@ func Kubernetes(e *env.Environment, out string, g GitOps) ([]string, error) {
 		}
 	}
 	if d := e.Dependencies["s3"]; d != nil && d.Placement == env.Kubernetes {
-		sts := map[string]any{"apiVersion": "apps/v1", "kind": "StatefulSet", "metadata": meta("s3", 0),
+		// First: the backups' bucket and the cluster's WAL archive are on it.
+		sts := map[string]any{"apiVersion": "apps/v1", "kind": "StatefulSet", "metadata": meta("s3", -2),
 			"spec": map[string]any{"serviceName": "s3", "replicas": 1, "selector": map[string]any{"matchLabels": map[string]any{"app": "s3"}},
 				"template": map[string]any{"metadata": map[string]any{"labels": map[string]any{"app": "s3"}},
 					"spec": map[string]any{"containers": []any{map[string]any{"name": "rustfs", "image": "rustfs/rustfs:" + d.Version,
@@ -175,7 +257,7 @@ func Kubernetes(e *env.Environment, out string, g GitOps) ([]string, error) {
 						"volumeMounts": []any{map[string]any{"name": "data", "mountPath": "/data"}}}}}},
 				"volumeClaimTemplates": []any{map[string]any{"metadata": map[string]any{"name": "data"},
 					"spec": map[string]any{"accessModes": []any{"ReadWriteOnce"}, "resources": map[string]any{"requests": map[string]any{"storage": "2Gi"}}}}}}}
-		if err := write("env/20-s3.yaml", sts, alias("s3", Ports["s3"], map[string]any{"app": "s3"})); err != nil {
+		if err := write("env/20-s3.yaml", sts, alias("s3", Ports["s3"], map[string]any{"app": "s3"}, -2)); err != nil {
 			return nil, err
 		}
 	}
@@ -192,9 +274,7 @@ func Kubernetes(e *env.Environment, out string, g GitOps) ([]string, error) {
 				// The stock image of the version: the operator takes an image
 				// it is given for one built already, unless told it is not.
 				"spec": map[string]any{"instances": 1, "image": "quay.io/keycloak/keycloak:" + d.Version, "startOptimized": false,
-					"db": map[string]any{"vendor": "postgres", "host": "postgres", "database": "keycloak",
-						"usernameSecret": map[string]any{"name": "postgres-reasonr", "key": "username"},
-						"passwordSecret": map[string]any{"name": "postgres-reasonr", "key": "password"}},
+					"db":       keycloakDB(e),
 					"http":     map[string]any{"httpEnabled": true, "httpPort": Ports["keycloak"]},
 					"hostname": map[string]any{"hostname": e.Domains.SSO, "strict": false},
 					"proxy":    map[string]any{"headers": "xforwarded"}}},
@@ -256,6 +336,12 @@ func Kubernetes(e *env.Environment, out string, g GitOps) ([]string, error) {
 			"spec": map[string]any{"backoffLimit": 20, "template": map[string]any{"spec": map[string]any{"restartPolicy": "OnFailure",
 				"containers": []any{container("migrate")}, "volumes": volumes}}}},
 	}
+	replicas := func(n int) int {
+		if g.Hold {
+			return 0
+		}
+		return n
+	}
 	roles := make([]string, 0, len(e.Engine.Roles))
 	for r := range e.Engine.Roles {
 		roles = append(roles, r)
@@ -269,8 +355,10 @@ func Kubernetes(e *env.Environment, out string, g GitOps) ([]string, error) {
 		probe := map[string]any{"httpGet": map[string]any{"path": "/readyz", "port": Ports["engine"]}, "periodSeconds": 5, "failureThreshold": 60}
 		c["readinessProbe"] = probe
 		c["livenessProbe"] = map[string]any{"httpGet": map[string]any{"path": "/healthz", "port": Ports["engine"]}, "periodSeconds": 10, "initialDelaySeconds": 60}
-		docs = append(docs, map[string]any{"apiVersion": "apps/v1", "kind": "Deployment", "metadata": meta(name, 4),
-			"spec": map[string]any{"replicas": e.Engine.Roles[r], "selector": map[string]any{"matchLabels": labels},
+		m := meta(name, 4)
+		m["labels"] = labels
+		docs = append(docs, map[string]any{"apiVersion": "apps/v1", "kind": "Deployment", "metadata": m,
+			"spec": map[string]any{"replicas": replicas(e.Engine.Roles[r]), "selector": map[string]any{"matchLabels": labels},
 				// Rolling: one at a time, the new one ready first.
 				"strategy": map[string]any{"type": "RollingUpdate", "rollingUpdate": map[string]any{"maxUnavailable": 0, "maxSurge": 1}},
 				"template": map[string]any{"metadata": map[string]any{"labels": labels},
@@ -283,6 +371,69 @@ func Kubernetes(e *env.Environment, out string, g GitOps) ([]string, error) {
 		"spec": map[string]any{"selector": map[string]any{"app": "engine", "role": "api"}, "ports": []any{map[string]any{"name": "http", "port": Ports["engine"], "targetPort": Ports["engine"]}}}})
 	if err := write("env/40-engine.yaml", docs...); err != nil {
 		return nil, err
+	}
+
+	// A restore's last steps, before the engine takes traffic (§8): the
+	// forget journal replayed from the environment backed up, at its
+	// latest point; then every tenant's state verified.
+	if r := g.Restore; r != nil && r.Since != "" {
+		var hooks []any
+		hook := func(name string, wave int, c map[string]any) map[string]any {
+			return map[string]any{"apiVersion": "batch/v1", "kind": "Job", "metadata": map[string]any{"name": name, "namespace": ns,
+				"annotations": map[string]any{"argocd.argoproj.io/hook": "Sync", "argocd.argoproj.io/sync-wave": strconv.Itoa(wave), "argocd.argoproj.io/hook-delete-policy": "BeforeHookCreation"}},
+				"spec": map[string]any{"backoffLimit": 10, "template": map[string]any{"spec": map[string]any{"restartPolicy": "OnFailure",
+					"containers": []any{c}, "volumes": volumes}}}}
+		}
+		replay := container("sensitive", "replay", "--since", r.Since)
+		if r.JournalEnv != "" {
+			// The journal's store read at the environment backed up.
+			var replayEnv []any
+			for _, v := range envs {
+				if v := v.(map[string]any); v["name"] == r.JournalEnv {
+					replayEnv = append(replayEnv, map[string]any{"name": r.JournalEnv, "value": strings.Replace(v["value"].(string), Connection(e, "postgres"),
+						fmt.Sprintf("postgres.reasonr-%s.svc.cluster.local:%d", r.From, Ports["postgres"]), 1)})
+					continue
+				}
+				replayEnv = append(replayEnv, v)
+			}
+			replay["env"] = replayEnv
+		}
+		hooks = append(hooks, hook("restore-replay", 5, replay))
+		for i, t := range r.Tenants {
+			hooks = append(hooks, hook("restore-verify-"+t, 6+i, container("verify", "--tenant", t)))
+		}
+		if err := write("env/45-restore.yaml", hooks...); err != nil {
+			return nil, err
+		}
+	}
+
+	// Vault kept initialised and unsealed; restored from the other
+	// environment's latest snapshot in a restore.
+	if d := e.Dependencies["vault"]; d != nil && d.Placement == env.Kubernetes {
+		restore := ""
+		if g.Restore != nil {
+			restore = "latest"
+		}
+		keeper := vaultKeeper(meta, kmsKey(config), restore)
+		if g.Restore != nil {
+			dep := keeper[len(keeper)-1].(map[string]any)
+			c := dep["spec"].(map[string]any)["template"].(map[string]any)["spec"].(map[string]any)["containers"].([]any)[0].(map[string]any)
+			for _, v := range c["env"].([]any) {
+				if v := v.(map[string]any); v["name"] == "S3" {
+					v["value"] = fmt.Sprintf("http://s3.reasonr-%s.svc.cluster.local:%d", g.Restore.From, Ports["s3"])
+				}
+			}
+		}
+		if err := write("env/05-vault.yaml", keeper...); err != nil {
+			return nil, err
+		}
+	}
+	// The backups: the bucket, PostgreSQL's schedule, Vault's snapshots,
+	// every tenant's export.
+	if backedUp {
+		if err := write("env/50-backups.yaml", backups(e, meta, container, volumes, tenantsOf(config))...); err != nil {
+			return nil, err
+		}
 	}
 
 	// The image the engine runs: the artifact's with the model and its
@@ -450,4 +601,18 @@ func cmpOr(a, b string) string {
 		return a
 	}
 	return b
+}
+
+// keycloakDB is Keycloak's database: the environment's PostgreSQL by its
+// name, or every member of a Patroni cluster (its primary).
+func keycloakDB(e *env.Environment) map[string]any {
+	db := map[string]any{"vendor": "postgres", "database": "keycloak",
+		"usernameSecret": map[string]any{"name": "postgres-reasonr", "key": "username"},
+		"passwordSecret": map[string]any{"name": "postgres-reasonr", "key": "password"}}
+	if c := Connection(e, "postgres"); strings.Contains(c, ",") {
+		db["url"] = "jdbc:postgresql://" + c + "/keycloak?targetServerType=primary"
+	} else {
+		db["host"] = "postgres"
+	}
+	return db
 }

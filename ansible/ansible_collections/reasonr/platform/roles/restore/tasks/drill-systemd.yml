@@ -1,0 +1,36 @@
+---
+# The drill's end on Linux services: Vault's newest snapshot restored into a
+# scratch Vault (a transient unit on 18200), unsealed with the
+# environment's keys, its KMS key read; then everything made deleted.
+- name: The keys on the controller
+  ansible.builtin.set_fact:
+    vault_keys_data: "{{ lookup('ansible.builtin.file', playbook_dir + '/vault-keys.json') | from_json }}"
+    restore_project: "{{ restore_unit }}"
+
+- name: The Vault's check's script
+  ansible.builtin.template:
+    src: vault.sh.j2
+    dest: "{{ restore_dir }}/vault.sh"
+    mode: "0700"
+  become: true
+
+- name: Vault's latest snapshot into a scratch Vault
+  ansible.builtin.command: sh {{ restore_dir }}/vault.sh
+  args:
+    chdir: /tmp
+  register: vault_drill
+  become: true
+
+- name: Vault's check
+  ansible.builtin.debug:
+    msg: "{{ vault_drill.stdout_lines | last }}"
+
+- name: The drill's environment deleted
+  ansible.builtin.shell: |
+    systemctl stop {{ restore_unit }}-vault {{ restore_unit }}-engine 2>/dev/null || true
+    sudo -u postgres {{ restore_pgbin }}/pg_ctl -D {{ restore_pgdata }} -m fast stop || true
+    rm -rf {{ restore_dir }}
+  args:
+    chdir: /tmp
+  changed_when: true
+  become: true

@@ -1,14 +1,28 @@
 # {{ ansible_managed }}
 name: reasonr-postgres
+{% set backed_up = reasonr_s3 is defined %}
 services:
   postgres:
-    image: postgres:{{ reasonr_postgres.version }}
+    image: {{ ('reasonr-postgres:' if backed_up else 'postgres:') ~ reasonr_postgres.version }}
     restart: unless-stopped
     extra_hosts: {{ reasonr_extra_hosts | default([]) | to_json }}
+{% if backed_up %}
+    # The WAL archived to the environment's S3 as it fills, or every 5
+    # minutes (plan 0042 §8): any point of the last 30 days.
+    command: ["postgres", "-c", "archive_mode=on", "-c", "archive_timeout=300",
+              "-c", "archive_command=barman-cloud-wal-archive --endpoint-url http://{{ reasonr_connections['s3'] }} --gzip s3://backups/postgres pg{{ reasonr_postgres.version }} %p"]
+{% endif %}
     environment:
       POSTGRES_USER: reasonr
       POSTGRES_PASSWORD: "{{ reasonr_secrets['postgres-password'] }}"
       POSTGRES_DB: reasonr
+{% if backed_up %}
+      PGUSER: reasonr
+      AWS_ACCESS_KEY_ID: "{{ reasonr_secrets['s3-access-key'] }}"
+      AWS_SECRET_ACCESS_KEY: "{{ reasonr_secrets['s3-secret-key'] }}"
+      AWS_DEFAULT_REGION: us-east-1
+      S3_ENDPOINT: "http://{{ reasonr_connections['s3'] }}"
+{% endif %}
     ports: ["5432:5432"]
     # PostgreSQL 18+ keeps its data in a version subdirectory of one mount,
     # so pg_upgrade --link works across a major update.

@@ -41,11 +41,19 @@ func TestKubernetes(t *testing.T) {
 	has("the root", read("argocd/root.yaml"), "repoURL: https://git.example.com/acme/gitops", "path: staging/apps", "targetRevision: HEAD")
 	has("CloudNativePG", read("apps/00-staging-k8s-cnpg.yaml"), "chart: cloudnative-pg", "sync-wave: \"-2\"")
 	has("the Keycloak operator", read("apps/01-staging-k8s-keycloak-operator.yaml"), "keycloak-k8s-resources")
-	has("Vault", read("apps/02-staging-k8s-vault.yaml"), "chart: vault", "VAULT_DEV_ROOT_TOKEN_ID", "secretKey: vault-token")
+	has("Vault", read("apps/02-staging-k8s-vault.yaml"), "chart: vault", `storage "raft"`, "dataStorage")
+	has("Vault's keeper", read("env/05-vault.yaml"), "kind: Deployment", "name: vault-keeper", "key: vault-token", "value: acme", "- secrets")
 	has("Keycloak", read("env/30-keycloak.yaml"), "kind: Keycloak", "startOptimized: false")
 	has("the environment's app", read("apps/03-staging-k8s-environment.yaml"), "path: staging/env", "namespace: reasonr-staging-k8s")
-	has("PostgreSQL", read("env/10-postgres.yaml"), "kind: Cluster", "postgresql:19-standard-trixie", "name: postgres-reasonr", "cnpg.io/instanceRole: primary")
+	has("PostgreSQL", read("env/10-postgres.yaml"), "kind: Cluster", "postgresql:19-system-trixie", "name: postgres-reasonr", "cnpg.io/instanceRole: primary",
+		"destinationPath: s3://backups/postgres", "retentionPolicy: 30d", "initdb:")
+	has("the backups", read("env/50-backups.yaml"), "name: backups-bucket", "--object-lock-enabled-for-bucket", "kind: ScheduledBackup",
+		"name: vault-snapshot", "name: logical-export", "- export", "- --tenant", "- default", "logical/$t/$d.ndjson")
 	has("RustFS", read("env/20-s3.yaml"), "rustfs/rustfs:1.0.7", "key: s3-secret-key")
+	// The S3's name resolves before the backups' bucket is made (wave -1).
+	if s3 := read("env/20-s3.yaml"); strings.Count(s3, `sync-wave: "-2"`) != 2 {
+		t.Errorf("the S3 and its Service not first:\n%s", s3)
+	}
 	engine := read("env/40-engine.yaml")
 	has("the engine", engine,
 		"argocd.argoproj.io/hook: Sync", "- migrate",
@@ -119,5 +127,97 @@ func TestKubernetesPreview(t *testing.T) {
 	}
 	if kc, err := os.ReadFile(filepath.Join(out, "env/30-keycloak.yaml")); err != nil || !strings.Contains(string(kc), "externalName: keycloak.reasonr-staging-k8s.svc.cluster.local") {
 		t.Errorf("the preview's Keycloak: %v\n%s", err, kc)
+	}
+}
+
+// TestKubernetesRestore: an environment made from another's backups:
+// PostgreSQL recovered from its archive to the time given, Vault from its
+// latest snapshot, both read from the other environment's S3; no backups
+// of its own.
+func TestKubernetesRestore(t *testing.T) {
+	e, err := env.Load("../check/testdata/platform", "staging-k8s")
+	if err != nil {
+		t.Fatal(err)
+	}
+	out := t.TempDir()
+	if _, err := Kubernetes(e, out, GitOps{Repo: "https://git.example.com/acme/gitops", Path: "drills/staging-k8s", Preview: "drill",
+		Restore: &Restore{From: "staging-k8s", To: "2026-12-14T10:00:00Z", Since: "2026-12-14T10:00:00Z", JournalEnv: "REASONR_DSN", Tenants: []string{"acme"}},
+		Hold:    true}); err != nil {
+		t.Fatal(err)
+	}
+	pg, _ := os.ReadFile(filepath.Join(out, "env/10-postgres.yaml"))
+	for _, want := range []string{"recovery:", "source: origin", "targetTime: \"2026-12-14T10:00:00Z\"", "http://s3.reasonr-staging-k8s.svc.cluster.local:9000", "serverName: pg19"} {
+		if !strings.Contains(string(pg), want) {
+			t.Errorf("no %q in the restored PostgreSQL:\n%s", want, pg)
+		}
+	}
+	if strings.Contains(string(pg), "initdb") || strings.Contains(string(pg), "retentionPolicy") {
+		t.Errorf("the restored PostgreSQL initialises or backs up:\n%s", pg)
+	}
+	keeper, _ := os.ReadFile(filepath.Join(out, "env/05-vault.yaml"))
+	if !strings.Contains(string(keeper), "name: RESTORE") || !strings.Contains(string(keeper), "s3.reasonr-staging-k8s.svc") {
+		t.Errorf("the keeper does not restore Vault:\n%s", keeper)
+	}
+	if _, err := os.Stat(filepath.Join(out, "env/50-backups.yaml")); err == nil {
+		t.Error("a restore backs itself up")
+	}
+	// The journal replayed from the environment backed up, every tenant
+	// verified, the engine held until then.
+	hooks, _ := os.ReadFile(filepath.Join(out, "env/45-restore.yaml"))
+	for _, want := range []string{"name: restore-replay", "- replay", "- --since", "@postgres.reasonr-staging-k8s.svc.cluster.local:5432/acme", "name: restore-verify-acme"} {
+		if !strings.Contains(string(hooks), want) {
+			t.Errorf("no %q in the restore's jobs:\n%s", want, hooks)
+		}
+	}
+	engine, _ := os.ReadFile(filepath.Join(out, "env/40-engine.yaml"))
+	if strings.Count(string(engine), "replicas: 0") != 2 {
+		t.Errorf("the engine is not held:\n%s", engine)
+	}
+}
+
+// TestKubernetesHosted: an environment with the engine in Kubernetes and
+// PostgreSQL by Patroni on hosts (C2): the cluster reaches every member by
+// its name, a host behind NAT at its reach; Keycloak takes them all; the
+// hosts' parts get the collection's playbook, without the engine.
+func TestKubernetesHosted(t *testing.T) {
+	e, err := env.Load("../check/testdata/platform", "staging-hybrid")
+	if err != nil {
+		t.Fatal(err)
+	}
+	out := t.TempDir()
+	if _, err := Kubernetes(e, out, GitOps{Repo: "https://git.example.com/acme/gitops", Path: "hybrid"}); err != nil {
+		t.Fatal(err)
+	}
+	hosted, _ := os.ReadFile(filepath.Join(out, "env/01-hosted.yaml"))
+	for _, want := range []string{"name: postgres-2", "targetPort: 15432"} {
+		if !strings.Contains(string(hosted), want) {
+			t.Errorf("no %q in the hosted parts:\n%s", want, hosted)
+		}
+	}
+	// Argo CD leaves EndpointSlices out: they are beside, out of env/.
+	if strings.Contains(string(hosted), "EndpointSlice") {
+		t.Errorf("an EndpointSlice in the GitOps tree:\n%s", hosted)
+	}
+	endpoints, _ := os.ReadFile(filepath.Join(out, "endpoints.yaml"))
+	for _, want := range []string{"kind: EndpointSlice", "- 192.168.65.254", "port: 15432", "- 10.0.0.3", "kubernetes.io/service-name: postgres-3"} {
+		if !strings.Contains(string(endpoints), want) {
+			t.Errorf("no %q in the hosts' endpoints:\n%s", want, endpoints)
+		}
+	}
+	engine, _ := os.ReadFile(filepath.Join(out, "env/40-engine.yaml"))
+	if !strings.Contains(string(engine), "@postgres-1:5432,postgres-2:5432,postgres-3:5432/acme?target_session_attrs=read-write") {
+		t.Errorf("the engine's DSN:\n%s", engine)
+	}
+	kc, _ := os.ReadFile(filepath.Join(out, "env/30-keycloak.yaml"))
+	if !strings.Contains(string(kc), "url: jdbc:postgresql://postgres-1:5432,postgres-2:5432,postgres-3:5432/keycloak?targetServerType=primary") {
+		t.Errorf("Keycloak's database:\n%s", kc)
+	}
+	hostsOut := t.TempDir()
+	if _, err := Ansible(e, hostsOut); err != nil {
+		t.Fatal(err)
+	}
+	site, _ := os.ReadFile(filepath.Join(hostsOut, "site.yml"))
+	if !strings.Contains(string(site), "vitabaks.autobase.deploy_pgcluster") || strings.Contains(string(site), "reasonr.platform.engine") {
+		t.Errorf("the hosts' playbook:\n%s", site)
 	}
 }

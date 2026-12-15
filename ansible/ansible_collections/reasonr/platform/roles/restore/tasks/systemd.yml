@@ -1,0 +1,149 @@
+---
+# Restores the environment's backups beside it on Linux services (plan
+# 0042 §8), on the PostgreSQL's first host, keeping the three rules as in
+# Compose: a cluster recovered to the point on port 15432 (its base backup
+# and WAL by Barman Cloud), the engine of the release beside it on 18080
+# (transient units in the release's filesystem), the forget journal
+# replayed from the environment's own before it serves; a drill also
+# restores Vault's newest snapshot into a scratch Vault, then deletes it all.
+- name: The start
+  ansible.builtin.set_fact:
+    restore_started: "{{ now(utc=true).timestamp() | int }}"
+    restore_dir: "/var/lib/reasonr-{{ reasonr_restore.into }}"
+    restore_pgdata: "/var/lib/reasonr-{{ reasonr_restore.into }}/pg"
+    restore_unit: "reasonr-{{ reasonr_restore.into }}"
+    restore_pgbin: "{{ '/usr/lib/postgresql/' ~ reasonr_postgres.version ~ '/bin' if ansible_os_family == 'Debian' else '/usr/pgsql-' ~ reasonr_postgres.version ~ '/bin' }}"
+    restore_run: >-
+      systemd-run --wait --pipe --collect -p DynamicUser=true -p RootDirectory=/opt/reasonr/engine/root
+      -p "BindReadOnlyPaths=/var/lib/reasonr-{{ reasonr_restore.into }}/engine.yaml:/etc/reasonr/engine.yaml /opt/reasonr/engine/model:/model /opt/reasonr/engine/modules:/modules /etc/hosts /etc/resolv.conf"
+      -p EnvironmentFile=/var/lib/reasonr-{{ reasonr_restore.into }}/env
+
+- name: Nothing restored there yet
+  ansible.builtin.shell: |
+    systemctl stop {{ restore_unit }}-engine 2>/dev/null || true
+    [ ! -f {{ restore_pgdata }}/postmaster.pid ] || sudo -u postgres {{ restore_pgbin }}/pg_ctl -D {{ restore_pgdata }} -m immediate stop || true
+    rm -rf {{ restore_dir }}
+  changed_when: false
+  become: true
+
+- name: The directory
+  ansible.builtin.file:
+    path: "{{ restore_dir }}"
+    state: directory
+    owner: postgres
+    mode: "0750"
+  become: true
+
+- name: The scripts
+  ansible.builtin.copy:
+    src: pick.py
+    dest: "{{ restore_dir }}/pick.py"
+    mode: "0644"
+  become: true
+
+- name: PostgreSQL's script
+  ansible.builtin.template:
+    src: postgres-systemd.sh.j2
+    dest: "{{ restore_dir }}/postgres.sh"
+    mode: "0755"
+  become: true
+
+- name: PostgreSQL's base backup before the point, its WAL to the point
+  ansible.builtin.command: sudo -H -u postgres sh {{ restore_dir }}/postgres.sh
+  args:
+    chdir: /tmp
+  register: restore_base
+  become: true
+
+- name: The cluster beside, recovering to the point
+  ansible.builtin.command: >-
+    sudo -u postgres {{ restore_pgbin }}/pg_ctl -D {{ restore_pgdata }} -l {{ restore_dir }}/postgres.log -w -t 600
+    -o "-c port=15432 -c listen_addresses=127.0.0.1 -c archive_mode=off -c logging_collector=off -c shared_buffers=128MB -c unix_socket_directories=/tmp -c hba_file={{ restore_pgdata }}/pg_hba.conf -c ident_file={{ restore_pgdata }}/pg_ident.conf -c cluster_name={{ restore_unit }}"
+    start
+  args:
+    chdir: /tmp
+  become: true
+
+- name: Recovered, promoted
+  ansible.builtin.command: sudo -u postgres {{ restore_pgbin }}/psql -h /tmp -p 15432 -d reasonr -tAc "select pg_is_in_recovery()"
+  args:
+    chdir: /tmp
+  register: in_recovery
+  until: in_recovery.stdout == "f"
+  retries: 120
+  delay: 5
+  changed_when: false
+  become: true
+
+- name: The engine's configuration beside (its metrics on another port)
+  ansible.builtin.copy:
+    dest: "{{ restore_dir }}/engine.yaml"
+    content: "{{ reasonr_engine.config | regex_replace('listen: \":9100\"', 'listen: \":19100\"') }}"
+    mode: "0644"
+  become: true
+
+- name: The engine's environment beside, its stores the cluster beside
+  ansible.builtin.shell: >-
+    sed 's#{{ reasonr_connections['postgres'] }}#127.0.0.1:15432#g' /opt/reasonr/engine/env > {{ restore_dir }}/env && chmod 600 {{ restore_dir }}/env
+  changed_when: true
+  become: true
+
+- name: The engine's migration
+  ansible.builtin.command: "{{ restore_run }} {{ reasonr_artifact.entrypoint }} migrate --model /model --config /etc/reasonr/engine.yaml"
+  become: true
+
+# A second EnvironmentFile overrides the first (Environment= would not).
+- name: The forget journal replayed from the environment's own, before any traffic
+  ansible.builtin.shell: >-
+    grep '^{{ reasonr_restore.journal_env }}=' /opt/reasonr/engine/env > {{ restore_dir }}/journal &&
+    chmod 600 {{ restore_dir }}/journal &&
+    {{ restore_run }} -p EnvironmentFile={{ restore_dir }}/journal
+    {{ reasonr_artifact.entrypoint }} sensitive replay --since {{ reasonr_restore.since }} --model /model --config /etc/reasonr/engine.yaml
+  register: replay
+  become: true
+
+- name: Every tenant verified
+  ansible.builtin.command: "{{ restore_run }} {{ reasonr_artifact.entrypoint }} verify --tenant {{ item }} --model /model --config /etc/reasonr/engine.yaml"
+  loop: "{{ reasonr_restore.tenants }}"
+  register: verify
+  become: true
+
+- name: The engine up beside
+  ansible.builtin.command: >-
+    systemd-run --unit {{ restore_unit }}-engine --collect -p DynamicUser=true -p RootDirectory=/opt/reasonr/engine/root
+    -p "BindReadOnlyPaths={{ restore_dir }}/engine.yaml:/etc/reasonr/engine.yaml /opt/reasonr/engine/model:/model /opt/reasonr/engine/modules:/modules /etc/hosts /etc/resolv.conf"
+    -p EnvironmentFile={{ restore_dir }}/env
+    {{ reasonr_artifact.entrypoint }} serve --model /model --config /etc/reasonr/engine.yaml --listen :{{ reasonr_restore.port }}
+  become: true
+
+- name: Ready
+  ansible.builtin.uri:
+    url: "http://{{ reasonr_address }}:{{ reasonr_restore.port }}/readyz"
+  register: ready
+  until: ready.status == 200
+  retries: 90
+  delay: 2
+
+- name: The check (CHECK), against the restored engine at ENGINE
+  when: reasonr_restore.check | default('') != ''
+  ansible.builtin.command: "{{ reasonr_restore.check }}"
+  environment:
+    ENGINE: "http://{{ reasonr_address }}:{{ reasonr_restore.port }}"
+  delegate_to: localhost
+  become: false
+  register: restore_check
+  changed_when: false
+
+- name: The time to recover
+  ansible.builtin.debug:
+    msg: >-
+      {{ restore_base.stdout_lines | last }} beside the environment
+      {{ 'to ' ~ reasonr_restore.to if reasonr_restore.to else 'to the latest point' }};
+      replay: {{ replay.stderr_lines | select('search', 'forget') | list | last | default('') }};
+      verify: {{ verify.results | map(attribute='stdout') | join('; ') }};
+      {{ 'check: ' ~ (restore_check.stdout_lines | default([]) | join(' ')) ~ ';' if reasonr_restore.check | default('') != '' else '' }}
+      RTO={{ now(utc=true).timestamp() | int - restore_started | int }}s
+
+- name: The drill's Vault check and its end
+  when: reasonr_restore.drill
+  ansible.builtin.include_tasks: drill-systemd.yml

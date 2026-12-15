@@ -1,4 +1,139 @@
 ---
-- name: The keycloak as Linux services
-  ansible.builtin.fail:
-    msg: "mode systemd comes with stage P5 of plan 0042"
+# Keycloak as Linux services (plan 0042 §6): its Quarkus distribution of
+# the environment's newest release of the version on Java 21, built once
+# for PostgreSQL; the members of the part share its database and its
+# cluster's caches; the first imports the realms made from the model.
+- name: The newest release of the version
+  ansible.builtin.set_fact:
+    keycloak_release: >-
+      {{ lookup('ansible.builtin.url', 'https://api.github.com/repos/keycloak/keycloak/releases?per_page=100', split_lines=False)
+         | from_json | map(attribute='tag_name')
+         | select('match', '^' ~ (reasonr_keycloak.version | regex_escape) ~ '\.[0-9]+$')
+         | list | community.general.version_sort | last }}
+  run_once: true
+
+- name: Java 21 and unzip
+  ansible.builtin.package:
+    name: ["{{ 'openjdk-21-jre-headless' if ansible_os_family == 'Debian' else 'java-21-openjdk-headless' }}", unzip]
+    state: present
+  become: true
+
+- name: Keycloak's user
+  ansible.builtin.user:
+    name: keycloak
+    system: true
+    shell: /usr/sbin/nologin
+    # Not /opt/keycloak: that is the link to the current distribution.
+    home: /var/lib/keycloak
+  become: true
+
+- name: The distribution
+  ansible.builtin.unarchive:
+    src: "https://github.com/keycloak/keycloak/releases/download/{{ keycloak_release }}/keycloak-{{ keycloak_release }}.zip"
+    dest: /opt
+    remote_src: true
+    owner: keycloak
+    group: keycloak
+    creates: /opt/keycloak-{{ keycloak_release }}
+  become: true
+
+- name: The current one
+  ansible.builtin.file:
+    src: /opt/keycloak-{{ keycloak_release }}
+    dest: /opt/keycloak
+    state: link
+    force: true
+  become: true
+  notify: Keycloak rebuilt
+
+- name: The realms' directory
+  ansible.builtin.file:
+    path: /opt/keycloak/data/import
+    state: directory
+    owner: keycloak
+    group: keycloak
+    mode: "0750"
+  become: true
+
+- name: The realms made from the model
+  ansible.builtin.copy:
+    src: "{{ item }}"
+    dest: /opt/keycloak/data/import/
+    owner: keycloak
+    group: keycloak
+    mode: "0640"
+  loop: "{{ reasonr_keycloak.realms | default([]) }}"
+  become: true
+
+- name: Its settings
+  ansible.builtin.copy:
+    dest: /etc/default/keycloak
+    content: |
+      KC_DB=postgres
+      KC_DB_URL=jdbc:postgresql://{{ reasonr_connections['postgres'] }}/keycloak?targetServerType=primary
+      KC_DB_USERNAME=reasonr
+      KC_DB_PASSWORD={{ reasonr_secrets['postgres-password'] }}
+      KC_BOOTSTRAP_ADMIN_USERNAME=admin
+      KC_BOOTSTRAP_ADMIN_PASSWORD={{ reasonr_secrets['keycloak-admin-password'] }}
+      KC_HOSTNAME={{ reasonr_domains.sso | default('http://' + reasonr_address + ':8180', true) }}
+      KC_HOSTNAME_STRICT=false
+      KC_HTTP_ENABLED=true
+      KC_HTTP_PORT=8180
+      KC_HEALTH_ENABLED=true
+      # Its management (health) not on 9000: the S3's port on a shared host.
+      KC_HTTP_MANAGEMENT_PORT=9180
+      JAVA_OPTS_KC_HEAP=-Xms256m -Xmx512m
+    mode: "0600"
+  become: true
+  notify: Keycloak restarted
+
+- name: The unit
+  ansible.builtin.copy:
+    dest: /etc/systemd/system/keycloak.service
+    content: |
+      # Managed by the collection reasonr.platform: do not edit.
+      [Unit]
+      Description=Keycloak (ReasonR's people)
+      After=network-online.target
+      Wants=network-online.target
+
+      [Service]
+      User=keycloak
+      Group=keycloak
+      EnvironmentFile=/etc/default/keycloak
+      ExecStart=/opt/keycloak/bin/kc.sh start --optimized{{ ' --import-realm' if inventory_hostname == groups['reasonr_keycloak'][0] else '' }}
+      Restart=on-failure
+      TimeoutStartSec=300
+
+      [Install]
+      WantedBy=multi-user.target
+    mode: "0644"
+  become: true
+  notify: Keycloak restarted
+
+- name: Built for PostgreSQL (the distribution ships unbuilt)
+  ansible.builtin.shell: /opt/keycloak/bin/kc.sh build --db=postgres --health-enabled=true && touch /opt/keycloak/.built
+  args:
+    creates: /opt/keycloak/.built
+  become: true
+  become_user: keycloak
+
+- name: Running
+  ansible.builtin.systemd_service:
+    name: keycloak
+    enabled: true
+    state: started
+    daemon_reload: true
+  become: true
+
+- name: Restarted where it changed
+  ansible.builtin.meta: flush_handlers
+
+- name: Ready
+  ansible.builtin.uri:
+    url: "http://{{ reasonr_address }}:9180/health/ready"
+  register: keycloak_up
+  until: keycloak_up.status == 200
+  retries: 120
+  delay: 3
+  check_mode: false

@@ -1,0 +1,312 @@
+package render
+
+import (
+	"fmt"
+	"strings"
+
+	"gopkg.in/yaml.v3"
+
+	"github.com/tycheg/reasonr-deploy/internal/env"
+)
+
+// The Kubernetes way's Vault and backups (plan 0042 §6, §8): Vault keeps
+// its data in raft on a volume, kept initialised and unsealed by the
+// keeper; the backups go to the environment's S3 in the bucket backups,
+// versioned and locked: PostgreSQL by CloudNativePG (Barman Cloud: the WAL
+// and a daily base backup, so any point of the last 30 days), Vault by a
+// daily raft snapshot, every tenant by a daily logical export
+// (reasonrd export), kept a year.
+
+// toolsImage has kubectl, curl, jq and the AWS CLI: the keeper's and the
+// backups' jobs.
+const toolsImage = "alpine/k8s:1.37.4"
+
+// The backups' bucket and its prefixes.
+const (
+	backupBucket   = "backups"
+	postgresPrefix = "postgres"
+	vaultPrefix    = "vault"
+	logicalPrefix  = "logical"
+)
+
+// vaultHCL is Vault's configuration: raft on the volume, plain HTTP inside
+// the cluster.
+const vaultHCL = `ui = false
+disable_mlock = true
+listener "tcp" {
+  address = "[::]:8200"
+  cluster_address = "[::]:8201"
+  tls_disable = 1
+}
+storage "raft" {
+  path = "/vault/data"
+}
+api_addr = "http://vault:8200"
+cluster_addr = "http://vault-0.vault-internal:8201"
+`
+
+// vaultValues are the Vault chart's values: one server on raft.
+func vaultValues() map[string]any {
+	return map[string]any{
+		"fullnameOverride": "vault",
+		"server": map[string]any{
+			"standalone":  map[string]any{"enabled": true, "config": vaultHCL},
+			"dataStorage": map[string]any{"enabled": true, "size": "1Gi"},
+			"service":     map[string]any{"port": Ports["vault"]},
+			// No Kubernetes auth: no binding of the cluster's to share.
+			"authDelegator": map[string]any{"enabled": false},
+		},
+		"injector": map[string]any{"enabled": false},
+	}
+}
+
+// keeperScript keeps Vault initialised, unsealed and set up as the compose
+// way's role does: the transit engine, the KMS's key and policy, the
+// engine's token (the environment's secret vault-token, with the KMS's
+// policy only, renewed) and the snapshots' token. The unseal key and the
+// root token are in the Secret vault-keys: copy it offline. With RESTORE
+// (a snapshot's key in the backups' bucket) a new Vault is first restored
+// from it and unsealed with vault-keys copied from the environment backed
+// up (a drill).
+const keeperScript = `#!/bin/bash
+set -u
+V=http://vault:8200
+secret() { kubectl get secret "$1" -o jsonpath="{.data.$2}" 2>/dev/null | base64 -d; }
+call() { curl -fsS -H "X-Vault-Token: $1" "${@:2}"; }
+configured=0
+renewed=0
+while true; do
+  sleep 3
+  st=$(curl -fsS "$V/v1/sys/seal-status") || continue
+  if [ "$(jq -r .initialized <<<"$st")" = false ]; then
+    if [ -n "${RESTORE:-}" ]; then
+      # A restore: the snapshot fetched first (latest: the newest), so a
+      # failure leaves Vault as it was.
+      snap=$RESTORE
+      if [ "$snap" = latest ]; then
+        snap=$(aws --endpoint-url "$S3" s3 ls "s3://$BUCKET/vault/" | awk '{print $4}' | sort | tail -1)
+        [ -n "$snap" ] && snap=vault/$snap
+      fi
+      [ -n "$snap" ] && aws --endpoint-url "$S3" s3 cp --quiet "s3://$BUCKET/$snap" /tmp/vault.snap || { echo "vault: no snapshot yet"; continue; }
+    fi
+    init=$(curl -fsS -X PUT "$V/v1/sys/init" -d '{"secret_shares":1,"secret_threshold":1}') || continue
+    key=$(jq -r '.keys_base64[0]' <<<"$init")
+    root=$(jq -r .root_token <<<"$init")
+    if [ -n "${RESTORE:-}" ]; then
+      # The new Vault takes the snapshot, then the keys it was made with.
+      curl -fsS -X PUT "$V/v1/sys/unseal" -d "{\"key\":\"$key\"}" >/dev/null
+      until call "$root" "$V/v1/sys/leader" | jq -e .is_self >/dev/null; do sleep 2; done
+      call "$root" -X POST --data-binary @/tmp/vault.snap "$V/v1/sys/storage/raft/snapshot-force" || exit 1
+      echo "vault: restored from $snap"
+    else
+      kubectl create secret generic vault-keys --from-literal=unseal="$key" --from-literal=root="$root" || exit 1
+      echo "vault: initialised; copy the Secret vault-keys offline"
+    fi
+    continue
+  fi
+  if [ "$(jq -r .sealed <<<"$st")" = true ]; then
+    key=$(secret vault-keys unseal) && curl -fsS -X PUT "$V/v1/sys/unseal" -d "{\"key\":\"$key\"}" >/dev/null && echo "vault: unsealed"
+    continue
+  fi
+  root=$(secret vault-keys root) || continue
+  if [ $configured = 0 ]; then
+    call "$root" -X POST "$V/v1/sys/mounts/transit" -d '{"type":"transit"}' >/dev/null 2>&1
+    call "$root" -X POST "$V/v1/transit/keys/$KEY" >/dev/null || continue
+    call "$root" -X PUT "$V/v1/sys/policies/acl/reasonr-kms" -d "$(jq -n --arg k "$KEY" '{policy: "path \"transit/encrypt/\($k)\" { capabilities = [\"update\"] }\npath \"transit/decrypt/\($k)\" { capabilities = [\"update\"] }\npath \"transit/datakey/*/\($k)\" { capabilities = [\"update\"] }\npath \"transit/keys/\($k)\" { capabilities = [\"read\"] }"}')" || continue
+    call "$root" -X PUT "$V/v1/sys/policies/acl/reasonr-snapshot" -d '{"policy":"path \"sys/storage/raft/snapshot\" { capabilities = [\"read\"] }"}' || continue
+    if ! call "$VAULT_TOKEN" "$V/v1/auth/token/lookup-self" >/dev/null 2>&1; then
+      call "$root" -X POST "$V/v1/auth/token/create-orphan" -d "$(jq -n --arg id "$VAULT_TOKEN" '{id: $id, policies: ["reasonr-kms"], period: "768h", display_name: "reasonr-engine"}')" >/dev/null || continue
+      echo "vault: the engine's token made"
+    fi
+    if ! kubectl get secret vault-snapshot >/dev/null 2>&1; then
+      t=$(call "$root" -X POST "$V/v1/auth/token/create-orphan" -d '{"policies":["reasonr-snapshot"],"period":"768h","display_name":"reasonr-snapshot"}' | jq -r .auth.client_token) || continue
+      kubectl create secret generic vault-snapshot --from-literal=token="$t" || continue
+    fi
+    configured=1
+    echo "vault: ready"
+  fi
+  # The periodic tokens renewed daily.
+  if [ $(( $(date +%s) - renewed )) -gt 86400 ]; then
+    call "$VAULT_TOKEN" -X POST "$V/v1/auth/token/renew-self" >/dev/null &&
+      call "$(secret vault-snapshot token)" -X POST "$V/v1/auth/token/renew-self" >/dev/null && renewed=$(date +%s)
+  fi
+done
+`
+
+// kmsKey is the transit key the engine's configuration names
+// (crypto.kms.key), reasonr by default.
+func kmsKey(config []byte) string {
+	var c struct {
+		Crypto struct {
+			KMS struct {
+				Key string `yaml:"key"`
+			} `yaml:"kms"`
+		} `yaml:"crypto"`
+	}
+	_ = yaml.Unmarshal(config, &c)
+	return cmpOr(c.Crypto.KMS.Key, "reasonr")
+}
+
+// s3Env is the AWS CLI's access to the environment's S3.
+func s3Env() []any {
+	return []any{
+		map[string]any{"name": "AWS_ACCESS_KEY_ID", "valueFrom": secretRef("s3-access-key")},
+		map[string]any{"name": "AWS_SECRET_ACCESS_KEY", "valueFrom": secretRef("s3-secret-key")},
+		map[string]any{"name": "AWS_DEFAULT_REGION", "value": "us-east-1"},
+		map[string]any{"name": "S3", "value": fmt.Sprintf("http://s3:%d", Ports["s3"])},
+		map[string]any{"name": "BUCKET", "value": backupBucket},
+	}
+}
+
+// vaultKeeper is the keeper's ServiceAccount, its Role (the namespace's
+// Secrets), the script and its Deployment.
+func vaultKeeper(meta func(string, int) map[string]any, key, restore string) []any {
+	envs := append(s3Env(),
+		map[string]any{"name": "VAULT_TOKEN", "valueFrom": secretRef("vault-token")},
+		map[string]any{"name": "KEY", "value": key})
+	if restore != "" {
+		envs = append(envs, map[string]any{"name": "RESTORE", "value": restore})
+	}
+	labels := map[string]any{"app": "vault-keeper"}
+	return []any{
+		map[string]any{"apiVersion": "v1", "kind": "ServiceAccount", "metadata": meta("vault-keeper", -1)},
+		map[string]any{"apiVersion": "rbac.authorization.k8s.io/v1", "kind": "Role", "metadata": meta("vault-keeper", -1),
+			"rules": []any{map[string]any{"apiGroups": []any{""}, "resources": []any{"secrets"}, "verbs": []any{"get", "create"}}}},
+		map[string]any{"apiVersion": "rbac.authorization.k8s.io/v1", "kind": "RoleBinding", "metadata": meta("vault-keeper", -1),
+			"roleRef":  map[string]any{"apiGroup": "rbac.authorization.k8s.io", "kind": "Role", "name": "vault-keeper"},
+			"subjects": []any{map[string]any{"kind": "ServiceAccount", "name": "vault-keeper"}}},
+		map[string]any{"apiVersion": "v1", "kind": "ConfigMap", "metadata": meta("vault-keeper", -1), "data": map[string]any{"keeper.sh": keeperScript}},
+		map[string]any{"apiVersion": "apps/v1", "kind": "Deployment", "metadata": meta("vault-keeper", -1),
+			"spec": map[string]any{"replicas": 1, "selector": map[string]any{"matchLabels": labels},
+				"template": map[string]any{"metadata": map[string]any{"labels": labels},
+					"spec": map[string]any{"serviceAccountName": "vault-keeper",
+						"containers": []any{map[string]any{"name": "keeper", "image": toolsImage, "command": []any{"bash", "/keeper/keeper.sh"},
+							"env": envs, "volumeMounts": []any{map[string]any{"name": "keeper", "mountPath": "/keeper"}}}},
+						"volumes": []any{map[string]any{"name": "keeper", "configMap": map[string]any{"name": "vault-keeper"}}}}}}},
+	}
+}
+
+// bucketScript makes the backups' bucket: versioned, locked (a stolen
+// credential cannot delete a backup for 30 days), the logical exports
+// kept a year and the snapshots 30 days.
+const bucketScript = `set -eu
+a="aws --endpoint-url $S3"
+if ! $a s3api head-bucket --bucket "$BUCKET" 2>/dev/null; then
+  $a s3api create-bucket --bucket "$BUCKET" --object-lock-enabled-for-bucket
+fi
+$a s3api put-bucket-versioning --bucket "$BUCKET" --versioning-configuration Status=Enabled
+$a s3api put-object-lock-configuration --bucket "$BUCKET" \
+  --object-lock-configuration '{"ObjectLockEnabled":"Enabled","Rule":{"DefaultRetention":{"Mode":"GOVERNANCE","Days":30}}}'
+$a s3api put-bucket-lifecycle-configuration --bucket "$BUCKET" --lifecycle-configuration '{"Rules":[
+  {"ID":"logical","Status":"Enabled","Filter":{"Prefix":"logical/"},"Expiration":{"Days":365},"NoncurrentVersionExpiration":{"NoncurrentDays":30}},
+  {"ID":"vault","Status":"Enabled","Filter":{"Prefix":"vault/"},"Expiration":{"Days":30},"NoncurrentVersionExpiration":{"NoncurrentDays":30}}]}'
+echo "the bucket $BUCKET: versioned, locked 30 days"
+`
+
+// snapshotScript is the daily raft snapshot of Vault.
+const snapshotScript = `set -eu
+f=/tmp/vault-$(date -u +%Y-%m-%dT%H%M%SZ).snap
+curl -fsS -H "X-Vault-Token: $VAULT_SNAPSHOT_TOKEN" http://vault:8200/v1/sys/storage/raft/snapshot -o "$f"
+aws --endpoint-url "$S3" s3 cp "$f" "s3://$BUCKET/vault/$(basename "$f")"
+`
+
+// uploadScript uploads the tenants' exports the init container wrote.
+const uploadScript = `set -eu
+d=$(date -u +%Y-%m-%dT%H%M%SZ)
+for f in /backup/*.ndjson; do
+  t=$(basename "$f" .ndjson)
+  aws --endpoint-url "$S3" s3 cp "$f" "s3://$BUCKET/logical/$t/$d.ndjson"
+done
+`
+
+// backups are the bucket's job, the PostgreSQL cluster's schedule, the
+// Vault snapshots' and the logical exports' CronJobs. engine is the
+// engine's container (the export runs in its image with its
+// configuration).
+func backups(e *env.Environment, meta func(string, int) map[string]any, engine func(...string) map[string]any, volumes []any, tenants []string) []any {
+	var docs []any
+	job := func(script string, envs []any) map[string]any {
+		return map[string]any{"restartPolicy": "OnFailure",
+			"containers": []any{map[string]any{"name": "backup", "image": toolsImage, "command": []any{"bash", "-c", script}, "env": envs}}}
+	}
+	if d := e.Dependencies["s3"]; d != nil && d.Placement == env.Kubernetes {
+		bucket := map[string]any{"apiVersion": "batch/v1", "kind": "Job", "metadata": meta("backups-bucket", -1),
+			"spec": map[string]any{"backoffLimit": 30, "template": map[string]any{"spec": job(bucketScript, s3Env())}}}
+		bucket["metadata"].(map[string]any)["annotations"].(map[string]any)["argocd.argoproj.io/hook"] = "Sync"
+		bucket["metadata"].(map[string]any)["annotations"].(map[string]any)["argocd.argoproj.io/hook-delete-policy"] = "BeforeHookCreation"
+		docs = append(docs, bucket)
+	}
+	daily := func(name, schedule string, spec map[string]any) map[string]any {
+		return map[string]any{"apiVersion": "batch/v1", "kind": "CronJob", "metadata": meta(name, 5),
+			"spec": map[string]any{"schedule": schedule, "concurrencyPolicy": "Forbid", "successfulJobsHistoryLimit": 3, "failedJobsHistoryLimit": 3,
+				"jobTemplate": map[string]any{"spec": map[string]any{"backoffLimit": 3, "template": map[string]any{"spec": spec}}}}}
+	}
+	if d := e.Dependencies["postgres"]; d != nil && d.Placement == env.Kubernetes {
+		docs = append(docs, map[string]any{"apiVersion": "postgresql.cnpg.io/v1", "kind": "ScheduledBackup", "metadata": meta("postgres-daily", 5),
+			"spec": map[string]any{"schedule": "0 0 2 * * *", "immediate": true, "backupOwnerReference": "self",
+				"cluster": map[string]any{"name": "postgres"}}})
+	}
+	if d := e.Dependencies["vault"]; d != nil && d.Placement == env.Kubernetes {
+		docs = append(docs, daily("vault-snapshot", "15 2 * * *", job(snapshotScript,
+			append(s3Env(), map[string]any{"name": "VAULT_SNAPSHOT_TOKEN", "valueFrom": map[string]any{"secretKeyRef": map[string]any{"name": "vault-snapshot", "key": "token"}}}))))
+	}
+	// Every tenant's export, then their upload.
+	var exports []any
+	for _, t := range tenants {
+		c := engine("export", "--tenant", t, "--out", "/backup/"+t+".ndjson")
+		c["name"] = "export-" + t
+		c["volumeMounts"] = append(c["volumeMounts"].([]any), map[string]any{"name": "backup", "mountPath": "/backup"})
+		delete(c, "ports")
+		exports = append(exports, c)
+	}
+	spec := job(uploadScript, s3Env())
+	spec["initContainers"] = exports
+	spec["containers"].([]any)[0].(map[string]any)["volumeMounts"] = []any{map[string]any{"name": "backup", "mountPath": "/backup"}}
+	spec["volumes"] = append(append([]any{}, volumes...), map[string]any{"name": "backup", "emptyDir": map[string]any{}})
+	docs = append(docs, daily("logical-export", "30 2 * * *", spec))
+	return docs
+}
+
+// postgresBackup is the CloudNativePG cluster's backup: Barman Cloud to
+// the backups' bucket, compressed, kept 30 days, under pg<major>: a major
+// update starts its own chain, as in the other ways.
+func postgresBackup(major string) map[string]any {
+	cred := func(key string) map[string]any { return map[string]any{"name": "reasonr-secrets", "key": key} }
+	return map[string]any{
+		"retentionPolicy": "30d",
+		"barmanObjectStore": map[string]any{
+			"destinationPath": "s3://" + backupBucket + "/" + postgresPrefix,
+			"serverName":      "pg" + major,
+			"endpointURL":     fmt.Sprintf("http://s3:%d", Ports["s3"]),
+			"s3Credentials":   map[string]any{"accessKeyId": cred("s3-access-key"), "secretAccessKey": cred("s3-secret-key")},
+			"wal":             map[string]any{"compression": "gzip"},
+			"data":            map[string]any{"compression": "gzip"},
+		},
+	}
+}
+
+// tenantsOf are the tenants the engine's configuration serves (tenants:),
+// default without them.
+func tenantsOf(config []byte) []string {
+	var c struct {
+		Tenants map[string]any `yaml:"tenants"`
+	}
+	_ = yaml.Unmarshal(config, &c)
+	var out []string
+	for t := range c.Tenants {
+		out = append(out, t)
+	}
+	if len(out) == 0 {
+		return []string{"default"}
+	}
+	sortStrings(out)
+	return out
+}
+
+func sortStrings(s []string) {
+	for i := 1; i < len(s); i++ {
+		for j := i; j > 0 && strings.Compare(s[j-1], s[j]) > 0; j-- {
+			s[j-1], s[j] = s[j], s[j-1]
+		}
+	}
+}

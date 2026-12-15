@@ -1,0 +1,4 @@
+hosts:
+  db1: {address: 10.0.0.1, os: debian-13}
+  db2: {address: 10.0.0.2, os: rocky-10, reach: {address: 192.168.65.254, ports: {5432: 15432}}}
+  db3: {address: 10.0.0.3, os: debian-13}

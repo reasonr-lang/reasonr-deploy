@@ -1,0 +1,104 @@
+{
+  "$schema": "https://docs.renovatebot.com/renovate-schema.json",
+  "description": "ReasonR's preset (plan 0042 §7): every pin of a ReasonR release moved together, one merge request per part, merged by the pipeline when green. extends: [\"github>tycheg/reasonr-deploy//renovate/default\"] (on GitLab with GITHUB_COM_TOKEN, or local> of a mirror). Self-hosted Renovate runs the postUpgradeTasks (allowedCommands): the sums and the syntax a release replaces.",
+  "customManagers": [
+    {
+      "customType": "regex",
+      "description": "The framework's tools in a Makefile, each by its repository's tags",
+      "managerFilePatterns": [
+        "/(^|/)Makefile$/"
+      ],
+      "matchStrings": [
+        "(?m)^COMPILER \\?= (?<currentValue>v\\d+\\.\\d+\\.\\d+)$",
+        "(?m)^REASONR \\?= (?<currentValue>v\\d+\\.\\d+\\.\\d+)$",
+        "(?m)^REASONR_BUILD \\?= (?<currentValue>v\\d+\\.\\d+\\.\\d+)$",
+        "(?m)^AUTH \\?= (?<currentValue>v\\d+\\.\\d+\\.\\d+)$",
+        "(?m)^DEPLOY \\?= (?<currentValue>v\\d+\\.\\d+\\.\\d+)$",
+        "(?m)^VERSION \\?= (?<currentValue>v\\d+\\.\\d+\\.\\d+)$"
+      ],
+      "depNameTemplate": "reasonr",
+      "packageNameTemplate": "tycheg/reasonr-compiler",
+      "datasourceTemplate": "github-tags"
+    },
+    {
+      "customType": "regex",
+      "description": "reasonr-build in a Dockerfile",
+      "managerFilePatterns": [
+        "/(^|/)Dockerfile$/"
+      ],
+      "matchStrings": [
+        "ARG (?:REASONR_BUILD|VERSION)=(?<currentValue>v\\d+\\.\\d+\\.\\d+)"
+      ],
+      "depNameTemplate": "reasonr",
+      "packageNameTemplate": "tycheg/reasonr-engine",
+      "datasourceTemplate": "github-tags"
+    },
+    {
+      "customType": "regex",
+      "description": "The model's modules (reasonr.yaml's requires)",
+      "managerFilePatterns": [
+        "/(^|/)reasonr\\.yaml$/"
+      ],
+      "matchStrings": [
+        "github\\.com/(?<packageName>tycheg/[a-z0-9-]+): (?<currentValue>v\\d+\\.\\d+\\.\\d+)"
+      ],
+      "depNameTemplate": "{{{packageName}}}",
+      "datasourceTemplate": "github-tags"
+    },
+    {
+      "customType": "regex",
+      "description": "The engine's manifests: the engine, its port, the plugins (packages of the framework's repositories, each at its repository's tag)",
+      "managerFilePatterns": [
+        "/(^|/)(components|reasonrd)\\.yaml$/"
+      ],
+      "matchStrings": [
+        "github\\.com/(?<packageName>tycheg/[a-z0-9-]+)(?:/[a-z0-9/-]+)? (?<currentValue>v\\d+\\.\\d+\\.\\d+)"
+      ],
+      "datasourceTemplate": "github-tags",
+      "depNameTemplate": "{{{packageName}}}"
+    },
+    {
+      "customType": "regex",
+      "description": "reasonr-deploy's pipelines called by the CI",
+      "managerFilePatterns": [
+        "/(^|/)\\.github/workflows/[^/]+\\.ya?ml$/",
+        "/(^|/)\\.gitlab-ci\\.yml$/"
+      ],
+      "matchStrings": [
+        "tycheg/reasonr-deploy/\\.github/workflows/[a-z]+\\.yml@(?<currentValue>v\\d+\\.\\d+\\.\\d+)",
+        "deploy-ref: \"?(?<currentValue>v\\d+\\.\\d+\\.\\d+)",
+        "reasonr-deploy/(?:model|platform|promote|deploy)@(?<currentValue>v\\d+\\.\\d+\\.\\d+)"
+      ],
+      "depNameTemplate": "reasonr",
+      "packageNameTemplate": "tycheg/reasonr-deploy",
+      "datasourceTemplate": "github-tags"
+    }
+  ],
+  "packageRules": [
+    {
+      "description": "ReasonR moves as one: every pin of its release in one merge request",
+      "matchPackageNames": [
+        "reasonr",
+        "/^tycheg\\//",
+        "/^github\\.com\\/tycheg\\//",
+        "/^@tycheg\\/reasonr-/"
+      ],
+      "groupName": "ReasonR",
+      "groupSlug": "reasonr",
+      "separateMajorMinor": false,
+      "commitMessageTopic": "ReasonR",
+      "automerge": true,
+      "automergeType": "pr",
+      "platformAutomerge": true
+    }
+  ],
+  "postUpgradeTasks": {
+    "commands": [
+      "sh -c 'for d in $(git ls-files \"*go.mod\" | xargs -n1 dirname); do (cd \"$d\" && go mod tidy); done; [ ! -f reasonr.yaml ] || reasonr mod download; [ ! -d src ] || reasonr fmt --migrate src || true'"
+    ],
+    "executionMode": "branch",
+    "fileFilters": [
+      "**/*"
+    ]
+  }
+}

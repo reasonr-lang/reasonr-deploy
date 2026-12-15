@@ -1,0 +1,101 @@
+#!/usr/bin/env bash
+# The two compatibility checks of a release (plan 0042 §5), for a model:
+# during a rollout the old and the new engines run together on the schema
+# the new one migrated.
+#   1. the old release's tests pass on a database the new release migrated;
+#   2. (COMPAT_MIXED=true) both releases' engines serve that database at
+#      once, each running its own tests. Not by default yet: a test's tenant
+#      lives in the engine that made it, and the other engine's dispatch,
+#      sharing the effect stream's cursor, passes over its units — the
+#      check needs test tenants the engines share.
+# OLD is the old release, a git ref of the model (by default its tag before
+# HEAD; in a merge request its target branch); the new one is the working
+# tree. Each release's engine is built by its own Makefile (make tools)
+# into a GOPATH of its own. PostgreSQL comes from COMPAT_DSN or a container
+# (POSTGRES_IMAGE).
+set -euo pipefail
+OLD=${OLD:-$(git describe --tags --abbrev=0 HEAD^)}
+work=$(mktemp -d)
+cleanup() {
+  [ -z "${pids:-}" ] || kill $pids 2>/dev/null || true
+  [ -z "${pg:-}" ] || docker rm -f "$pg" >/dev/null 2>&1 || true
+  git worktree remove --force "$work/old" >/dev/null 2>&1 || true
+}
+trap cleanup EXIT
+pids=
+# Tests at once on each engine (COMPAT_PARALLEL): both engines share one
+# PostgreSQL, and a moved clock fires a tenant's timers at once.
+par=${COMPAT_PARALLEL:-4}
+say() { echo "compat: $*"; }
+
+git worktree add -q --detach "$work/old" "$OLD"
+modcache=$(go env GOMODCACHE)
+engine() { # the release in $1 built into $2/bin
+  (cd "$1" && export GOPATH="$2" GOMODCACHE="$modcache" PATH="$2/bin:$PATH" &&
+    make -s tools >/dev/null && reasonr mod download >/dev/null &&
+    # A model's own engine (reasonrd.yaml) keeps its tests in memory: the
+    # checks build it again with the PostgreSQL store of its version.
+    if [ -f reasonrd.yaml ] && ! grep -q reasonr-postgres reasonrd.yaml; then
+      v=$(sed -n 's/^engine: github.com\/tycheg\/reasonr-engine //p' reasonrd.yaml)
+      { cat reasonrd.yaml; echo "  - github.com/tycheg/reasonr-postgres/src $v"; } > "$2/reasonrd.compat.yaml"
+      cp "$2/reasonrd.compat.yaml" reasonrd.compat.yaml
+      reasonr-build -f reasonrd.compat.yaml -o "$2/bin/reasonrd" >/dev/null
+      rm -f reasonrd.compat.yaml
+    fi) || return 1
+  echo "$2/bin"
+}
+newbin=$(engine "$PWD" "$work/new")
+oldbin=$(engine "$work/old" "$work/oldgo")
+say "the old release $OLD and the new one built"
+
+dsn=${COMPAT_DSN:-}
+if [ -z "$dsn" ]; then
+  pg=reasonr-compat-$$
+  docker run -d --name "$pg" -e POSTGRES_USER=reasonr -e POSTGRES_PASSWORD=reasonr -e POSTGRES_DB=reasonr \
+    -p 127.0.0.1::5432 "${POSTGRES_IMAGE:-postgres:19}" >/dev/null
+  port=$(docker port "$pg" 5432/tcp | head -1 | cut -d: -f2)
+  until docker exec "$pg" pg_isready -U reasonr >/dev/null 2>&1; do sleep 1; done
+  dsn="postgres://reasonr:reasonr@127.0.0.1:$port/reasonr?sslmode=disable"
+fi
+cat > "$work/engine.yaml" <<YAML
+stores:
+  main: { type: postgres, dsn_env: COMPAT_DSN }
+state: main
+events: main
+projections: { default: main }
+# One master key for both releases' engines.
+crypto: { kms: { type: local, key_env: COMPAT_KEY }, forget_log: main }
+YAML
+export COMPAT_DSN=$dsn
+COMPAT_KEY=$(head -c 32 /dev/urandom | base64)
+export COMPAT_KEY
+
+# COMPAT_MIGRATE=old: the old release migrates instead (the checks' own
+# baseline: what fails then is not the new schema's doing).
+if [ "${COMPAT_MIGRATE:-new}" = old ]; then
+  "$oldbin/reasonrd" migrate --config "$work/engine.yaml" --model "$work/old/src" >/dev/null
+  say "the database migrated by the old release (the baseline)"
+else
+  "$newbin/reasonrd" migrate --config "$work/engine.yaml" --model src >/dev/null
+  say "the database migrated by the new release"
+fi
+
+serve() { # bin model port
+  "$1/reasonrd" serve --test --config "$work/engine.yaml" --model "$2" --listen "127.0.0.1:$3" >"$work/serve-$3.log" 2>&1 &
+  pids="$pids $!"
+  until curl -fsS "http://127.0.0.1:$3/readyz" >/dev/null 2>&1; do sleep 1; done
+}
+serve "$oldbin" "$work/old/src" 18901
+"$oldbin/reasonrd" test --driver api --url http://127.0.0.1:18901 --parallel "$par" ${COMPAT_RUN:+--run "$COMPAT_RUN"} "$work/old/src"
+say "1. the old release's tests pass on the new release's schema"
+
+[ "${COMPAT_MIXED:-}" = true ] || { say "2. skipped (COMPAT_MIXED=true runs it)"; exit 0; }
+serve "$newbin" src 18902
+"$oldbin/reasonrd" test --driver api --url http://127.0.0.1:18901 --parallel "$par" "$work/old/src" >"$work/old.out" 2>&1 & o=$!
+"$newbin/reasonrd" test --driver api --url http://127.0.0.1:18902 --parallel "$par" src >"$work/new.out" 2>&1 & n=$!
+ok=0
+wait $o || { ok=1; tail -20 "$work/old.out"; }
+wait $n || { ok=1; tail -20 "$work/new.out"; }
+tail -1 "$work/old.out" "$work/new.out"
+[ $ok = 0 ] || { say "2. the releases do not run together"; exit 1; }
+say "2. the old and the new engines serve one database at once, each release's tests passing"

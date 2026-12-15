@@ -1,0 +1,6 @@
+# {{ ansible_managed }}
+# PostgreSQL {{ reasonr_postgres.version }} with the binaries of {{ pg_running_major }}: pg_upgrade
+# between them (plan 0042 §6, a major update).
+FROM postgres:{{ reasonr_postgres.version }}
+RUN apt-get update && apt-get install -y --no-install-recommends postgresql-{{ pg_running_major }} && rm -rf /var/lib/apt/lists/*
+COPY upgrade.sh /upgrade.sh

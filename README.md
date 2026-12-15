@@ -35,7 +35,7 @@ connections:
   kms: {address: "https://vault.example.com", secret: "vault:secret/acme#token"}
 ```
 
-`reasonr-deploy check` refuses a description that deploys a dependency the engine does not use or misses one it does, uses an adapter the manifest does not link, places a dependency where the engine's way cannot reach it (plan 0042 §4), names a host the inventory lacks, leaves a variable the engine reads unset, or names a secret `secrets.yaml` does not; it warns of a version outside the release's support matrix.
+`reasonr-deploy check` refuses a description that deploys a dependency the engine does not use or misses one it does, uses an adapter the manifest does not link, places a dependency where the engine's way cannot reach it (plan 0042 §4), names a host the inventory lacks, spreads a PostgreSQL cluster of Linux services over distributions (its replicas are physical copies), leaves a variable the engine reads unset, or names a secret `secrets.yaml` does not; it warns of a version outside the release's support matrix.
 
 In the Compose way every container resolves the dependencies by their names (`postgres`, `vault`, `keycloak`, `s3`) and the environment's domains through `extra_hosts`, so an environment's `engine.yaml` names them the same on any host.
 
@@ -72,6 +72,21 @@ A product's CI calls them; `reasonr new --ci github|gitlab` writes the calls. Th
 | `deploy` | an environment from main; a pull request's preview (`preview: pr-12`), removed when it closes | the environment from main, a preview per merge request (`preview/mr-N`, stopped when it closes) |
 
 A release of the model thus reaches staging with no step by hand: its tag opens the platform's merge request, which merges once green; main's pipeline builds the engine's image with the model and renders the environment into the GitOps repository, and Argo CD applies it. Production takes the same merge request merged by a person. In Kubernetes a deploy needs the GitOps repository (`GITOPS_URL`, `GITOPS_TOKEN`) and a registry, or a kind cluster beside the runner (`KIND`); a preview also needs the cluster (`KUBECONFIG`) for its secrets. In Compose and Linux services it runs the collection's playbook from a runner that reaches the hosts.
+
+## Backups and restores
+
+Where an environment has its S3, its backups go to the bucket `backups` there, versioned and locked for 30 days (a stolen credential cannot delete one): PostgreSQL's WAL as it fills and a daily base backup by Barman Cloud (CloudNativePG's in Kubernetes, a container with Barman Cloud in Compose: one format), so any point of the last 30 days; Vault's daily raft snapshot; every tenant's daily `reasonrd export`, kept a year. In Kubernetes Vault keeps its data in raft, kept initialised, unsealed and set up by its keeper; its unseal key and root token are in the Secret `vault-keys`, to copy offline.
+
+```sh
+reasonr-deploy restore [--to 2026-12-14T10:00:00Z] [--into restore] staging   # beside it: <env>-<into>
+reasonr-deploy drill [--to …] staging                                          # restored, checked, timed, deleted
+```
+
+The restore keeps three rules (plan 0042 §8): every store to one point — the plan refuses a store the environment's PostgreSQL does not hold; the forget journal replayed from the environment's own, at its latest point, before the engine takes traffic (held at no replicas until the replay and every tenant's `reasonrd verify` ran); no point older than the backups' 30 days. In Kubernetes it renders the environment with the backups as its source into the GitOps repository (`GITOPS_URL`) at `restores/<into>`, and Vault comes from its newest snapshot with the keys it was made with; in Compose the collection's role `restore` makes a Compose project beside the environment. The drill also runs `CHECK` against the restored environment (the smoke and acceptance tests, a forgotten subject checked forgotten) and prints its time to recover (`RTO=`); a scheduled pipeline runs it monthly.
+
+## Updating the framework
+
+`renovate/default.json` is Renovate's preset for a product (`extends: ["github>tycheg/reasonr-deploy//renovate/default"]`): every pin of a ReasonR release — the Makefiles' tools, the manifests' modules, `reasonr.yaml`'s requires, the npm packages, the pipelines' versions — moved together in one merge request per repository, merged by the pipeline when it passes. A self-hosted Renovate also runs `go mod tidy`, `reasonr mod download` and `reasonr fmt --migrate` on the branch.
 
 ## Stages
 

@@ -1,4 +1,93 @@
 ---
-- name: The vault as Linux services
-  ansible.builtin.fail:
-    msg: "mode systemd comes with stage P5 of plan 0042"
+# Vault as Linux services (plan 0042 §6): HashiCorp's binary of the
+# environment's version, raft on every host of the part, the members
+# joining the first; then initialised, unsealed and set up as in Compose.
+- name: The newest release of the version
+  ansible.builtin.set_fact:
+    vault_release: >-
+      {{ (lookup('ansible.builtin.url', 'https://releases.hashicorp.com/vault/index.json', split_lines=False) | from_json).versions.keys()
+         | select('match', '^' ~ (reasonr_vault.version | regex_escape) ~ '\.[0-9]+$')
+         | list | community.general.version_sort | last }}
+  run_once: true
+
+- name: unzip
+  ansible.builtin.package:
+    name: unzip
+    state: present
+  become: true
+
+- name: Vault's user
+  ansible.builtin.user:
+    name: vault
+    system: true
+    shell: /usr/sbin/nologin
+    home: /opt/vault
+  become: true
+
+- name: Its directories
+  ansible.builtin.file:
+    path: "{{ item }}"
+    state: directory
+    owner: vault
+    group: vault
+    mode: "0750"
+  loop: [/opt/vault, /opt/vault/data, /etc/vault.d]
+  become: true
+
+- name: The binary
+  ansible.builtin.unarchive:
+    src: "https://releases.hashicorp.com/vault/{{ vault_release }}/vault_{{ vault_release }}_linux_{{ 'arm64' if ansible_architecture in ['aarch64', 'arm64'] else 'amd64' }}.zip"
+    dest: /usr/local/bin
+    remote_src: true
+    creates: /usr/local/bin/vault-{{ vault_release }}
+  become: true
+  register: vault_binary
+
+- name: Its version's mark
+  ansible.builtin.copy:
+    content: ""
+    dest: /usr/local/bin/vault-{{ vault_release }}
+    mode: "0644"
+  become: true
+  when: vault_binary is changed
+
+- name: The configuration
+  ansible.builtin.template:
+    src: vault.hcl.j2
+    dest: /etc/vault.d/vault.hcl
+    owner: vault
+    group: vault
+    mode: "0640"
+  become: true
+  notify: Vault restarted
+
+- name: The unit
+  ansible.builtin.template:
+    src: vault.service.j2
+    dest: /etc/systemd/system/vault.service
+    mode: "0644"
+  become: true
+  notify: Vault restarted
+
+- name: Running
+  ansible.builtin.systemd_service:
+    name: vault
+    enabled: true
+    state: started
+    daemon_reload: true
+  become: true
+
+- name: Restarted where it changed
+  ansible.builtin.meta: flush_handlers
+
+- name: Answering
+  ansible.builtin.uri:
+    url: "http://{{ reasonr_address }}:8200/v1/sys/health?uninitcode=200&sealedcode=200&standbycode=200"
+  register: vault_up
+  until: vault_up.status == 200
+  retries: 60
+  delay: 2
+  check_mode: false
+
+- name: Initialised, unsealed, set up
+  ansible.builtin.include_tasks: setup.yml

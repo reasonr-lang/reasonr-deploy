@@ -53,6 +53,9 @@ type Artifact struct {
 	Image   string `yaml:"image"`
 	Archive string `yaml:"archive"`
 	SHA256  string `yaml:"sha256"`
+	// Entrypoint is the engine's binary in the archive (the image's
+	// entry point); /reasonrd by default.
+	Entrypoint string `yaml:"entrypoint"`
 	// Model is the model's sources the engine compiles at start, until it
 	// starts from a built program (roadmap item 33.1); relative to the
 	// platform.
@@ -134,8 +137,23 @@ type Host struct {
 	// SSH is where Ansible reaches the host when it is not Address
 	// (host:port; a local virtual machine's forwarded port).
 	SSH string `yaml:"ssh"`
+	// Jump is the host Ansible goes through to reach Address on its own
+	// port ([user@]host:port; a local virtual machine's forwarded port), so
+	// the controller and the hosts reach each other alike (autobase's
+	// major update has the hosts copy to each other by SSH).
+	Jump string `yaml:"jump"`
 	// Key is the private key Ansible uses.
 	Key string `yaml:"key"`
+	// Reach is how a Kubernetes cluster reaches the host's parts when not
+	// at Address and their own ports (a local virtual machine behind NAT:
+	// the address of the host it runs on, the ports forwarded there).
+	Reach *Reach `yaml:"reach"`
+}
+
+// Reach is a host's address and ports as a cluster reaches them.
+type Reach struct {
+	Address string      `yaml:"address"`
+	Ports   map[int]int `yaml:"ports"` // a part's port → the port reached
 }
 
 // Load reads the environment name of the platform in root.

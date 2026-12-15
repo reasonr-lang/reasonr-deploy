@@ -9,14 +9,17 @@ import (
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
+	"crypto/sha256"
 	"crypto/x509"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/pem"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -195,6 +198,15 @@ func Connection(e *env.Environment, part string) string {
 	if part != "engine" && e.Dependencies[part] == nil {
 		return ""
 	}
+	// PostgreSQL by Patroni on several hosts: every member, the client
+	// finds the primary (target_session_attrs=read-write in the DSN).
+	if d := e.Dependencies[part]; d != nil && part == "postgres" && d.Placement == env.Systemd && len(d.Hosts) > 1 {
+		members := make([]string, len(d.Hosts))
+		for i := range d.Hosts {
+			members[i] = fmt.Sprintf("%s-%d:%d", part, i+1, Ports[part])
+		}
+		return strings.Join(members, ",")
+	}
 	return fmt.Sprintf("%s:%d", part, Ports[part])
 }
 
@@ -216,6 +228,12 @@ func ExtraHosts(e *env.Environment) []string {
 		if d.Placement == env.Compose || d.Placement == env.Systemd {
 			if a := addr(d.Hosts); a != "" {
 				out = append(out, name+":"+a)
+			}
+			// A part on several hosts: each by <part>-<i> too.
+			if len(d.Hosts) > 1 {
+				for i, h := range d.Hosts {
+					out = append(out, fmt.Sprintf("%s-%d:%s", name, i+1, e.Inventory.Hosts[h].Address))
+				}
 			}
 		}
 	}
@@ -244,7 +262,10 @@ func hostOf(u string) string {
 // Ansible writes the inventory, the variables and the playbook of an
 // environment deployed by Ansible into out.
 func Ansible(e *env.Environment, out string) ([]string, error) {
-	if e.Deploy != env.Compose && e.Deploy != env.Systemd {
+	// A Kubernetes environment's parts on hosts (C2) are Ansible's too: its
+	// playbook places them and not the engine.
+	hostedOnly := e.Deploy == env.Kubernetes
+	if e.Deploy != env.Compose && e.Deploy != env.Systemd && !hostedOnly {
 		return nil, fmt.Errorf("the environment deploys by %s, not by Ansible", e.Deploy)
 	}
 	secrets, err := Secrets(e)
@@ -255,7 +276,10 @@ func Ansible(e *env.Environment, out string) ([]string, error) {
 		return nil, err
 	}
 	// The inventory: every host, a group per part placed on hosts.
-	groups := map[string][]string{"engine": e.Engine.Hosts}
+	groups := map[string][]string{}
+	if !hostedOnly {
+		groups["engine"] = e.Engine.Hosts
+	}
 	for _, name := range e.Names() {
 		d := e.Dependencies[name]
 		if d.Placement == env.Compose || d.Placement == env.Systemd {
@@ -272,6 +296,11 @@ func Ansible(e *env.Environment, out string) ([]string, error) {
 	for _, h := range hostNames {
 		host := e.Inventory.Hosts[h]
 		v := map[string]any{"ansible_host": host.Address, "reasonr_address": host.Address}
+		if e.Deploy == env.Systemd || hostedOnly {
+			// The address the parts listen at (autobase's too): the
+			// inventory's, not the first private one a host has.
+			v["bind_address"] = host.Address
+		}
 		if host.User != "" {
 			v["ansible_user"] = host.User
 		}
@@ -288,6 +317,9 @@ func Ansible(e *env.Environment, out string) ([]string, error) {
 		if host.Key != "" {
 			v["ansible_ssh_private_key_file"] = host.Key
 		}
+		if host.Jump != "" {
+			v["ansible_ssh_common_args"] = jumpArgs(host)
+		}
 		hostVars[h] = v
 	}
 	children := map[string]any{}
@@ -297,6 +329,23 @@ func Ansible(e *env.Environment, out string) ([]string, error) {
 			members[h] = nil
 		}
 		children["reasonr_"+g] = map[string]any{"hosts": members}
+	}
+	// PostgreSQL as Linux services is a Patroni cluster by autobase
+	// (vitabaks.autobase): its groups, the first host the master.
+	pgPatroni := false
+	if d := e.Dependencies["postgres"]; d != nil && d.Placement == env.Systemd && len(d.Hosts) > 0 {
+		pgPatroni = true
+		set := func(hs []string) map[string]any {
+			m := map[string]any{}
+			for _, h := range hs {
+				m[h] = nil
+			}
+			return map[string]any{"hosts": m}
+		}
+		children["etcd_cluster"] = set(etcdHosts(e, d.Hosts))
+		children["master"] = set(d.Hosts[:1])
+		children["replica"] = set(d.Hosts[1:])
+		children["postgres_cluster"] = map[string]any{"children": map[string]any{"master": nil, "replica": nil}}
 	}
 	all["all"] = map[string]any{"hosts": hostVars, "children": children}
 	files := []string{}
@@ -317,7 +366,7 @@ func Ansible(e *env.Environment, out string) ([]string, error) {
 	// The variables: each part's mode and version, the connections.
 	vars := map[string]any{
 		"reasonr_environment": e.Name,
-		"reasonr_artifact":    map[string]any{"image": e.Artifact.Image, "archive": e.Artifact.Archive, "sha256": e.Artifact.SHA256},
+		"reasonr_artifact":    map[string]any{"image": e.Artifact.Image, "archive": archivePath(e), "sha256": archiveSum(e), "entrypoint": cmpOr(e.Artifact.Entrypoint, "/reasonrd")},
 		"reasonr_domains":     map[string]any{"app": e.Domains.App, "sso": e.Domains.SSO},
 		"reasonr_tenants":     e.Tenants,
 	}
@@ -400,14 +449,67 @@ func Ansible(e *env.Environment, out string) ([]string, error) {
 		sv[n] = l
 	}
 	vars["reasonr_secrets"] = sv
+	if pgPatroni {
+		d := e.Dependencies["postgres"]
+		v, _ := strconv.Atoi(d.Version)
+		vars["postgresql_version"] = v
+		vars["patroni_cluster_name"] = "reasonr-" + e.Name
+		vars["postgresql_users"] = []any{map[string]any{"name": "reasonr", "password": "{{ reasonr_secrets['postgres-password'] }}", "flags": "LOGIN"}}
+		var dbs []any
+		for _, db := range []string{"reasonr", "audit", "keycloak"} {
+			dbs = append(dbs, map[string]any{"db": db, "owner": "reasonr", "encoding": "UTF8", "lc_collate": "C.UTF-8", "lc_ctype": "C.UTF-8"})
+		}
+		vars["postgresql_databases"] = dbs
+		vars["with_haproxy_load_balancing"] = false
+		vars["pgbouncer_install"] = false
+		vars["tls_cert_generate"] = false
+		if _, ok := groups["s3"]; ok {
+			// The WAL archived by Barman Cloud, as in the other ways (the
+			// role postgres installs it).
+			vars["postgresql_archive_command"] = fmt.Sprintf("/opt/reasonr/barman/bin/barman-cloud-wal-archive --endpoint-url http://%s --gzip s3://backups/postgres pg%s %%p", Connection(e, "s3"), d.Version)
+		}
+	}
 	if err := write(filepath.Join("group_vars", "all.yml"), vars, head); err != nil {
 		return nil, err
 	}
 
 	// The playbook: Docker where a part runs in Compose, the dependencies,
 	// then Keycloak's realm and the engine, one host at a time.
-	order := []string{"postgres", "mongodb", "kafka", "vault", "s3", "keycloak"}
+	// The S3 first: PostgreSQL archives its WAL there from its start.
+	order := []string{"s3", "postgres", "mongodb", "kafka", "vault", "keycloak"}
 	var plays []map[string]any
+	if e.Deploy == env.Systemd || hostedOnly {
+		plays = append(plays, map[string]any{
+			"name":  "the parts' names",
+			"hosts": "all",
+			"roles": []string{"reasonr.platform.hosts"},
+		})
+	}
+	if pgPatroni {
+		// PostgreSQL's major update (plan 0042 §6): the environment's version
+		// above the cluster's running major runs autobase's pg_upgrade first.
+		v := e.Dependencies["postgres"].Version
+		plays = append(plays, map[string]any{
+			"name": "the PostgreSQL cluster's running major", "hosts": "master", "gather_facts": false,
+			"tasks": []any{
+				map[string]any{"name": "Patroni's state", "ansible.builtin.uri": map[string]any{
+					"url": "http://{{ bind_address }}:8008/patroni", "validate_certs": false}, "register": "patroni_state", "failed_when": false, "check_mode": false},
+				map[string]any{"name": "Its major, on every member and etcd's", "ansible.builtin.set_fact": map[string]any{
+					"reasonr_pg_running": "{{ ((patroni_state.json.server_version | int) // 10000) | string if patroni_state.status | default(0) == 200 else '' }}"},
+					"delegate_to": "{{ item }}", "delegate_facts": true, "loop": "{{ groups['postgres_cluster'] | union(groups['etcd_cluster']) }}"},
+			},
+		})
+		plays = append(plays, map[string]any{
+			"import_playbook": "vitabaks.autobase.pg_upgrade",
+			"when":            fmt.Sprintf("reasonr_pg_running | default('') != '' and reasonr_pg_running | int < %s", v),
+			"vars":            map[string]any{"pg_old_version": "{{ reasonr_pg_running }}", "pg_new_version": v},
+		})
+		// A cluster is made once; then autobase's configuration play takes
+		// the description's changes (its making refuses a data directory).
+		plays = append(plays,
+			map[string]any{"import_playbook": "vitabaks.autobase.deploy_pgcluster", "when": "reasonr_pg_running | default('') == ''"},
+			map[string]any{"import_playbook": "vitabaks.autobase.config_pgcluster", "when": "reasonr_pg_running | default('') != ''"})
+	}
 	if e.Deploy == env.Compose {
 		plays = append(plays, map[string]any{
 			"name":  "Docker",
@@ -424,14 +526,113 @@ func Ansible(e *env.Environment, out string) ([]string, error) {
 			})
 		}
 	}
-	plays = append(plays, map[string]any{
-		"name":   "the engine, one host at a time",
-		"hosts":  "reasonr_engine",
-		"serial": 1,
-		"roles":  []string{"reasonr.platform.engine"},
-	})
+	if !hostedOnly {
+		plays = append(plays, map[string]any{
+			"name":   "the engine, one host at a time",
+			"hosts":  "reasonr_engine",
+			"serial": 1,
+			"roles":  []string{"reasonr.platform.engine"},
+		})
+	}
+	// The backups (plan 0042 §8), where the environment has its S3.
+	if _, ok := groups["s3"]; ok && !hostedOnly {
+		if _, ok := groups["postgres"]; ok {
+			plays = append(plays, map[string]any{
+				"name":  "the backups",
+				"hosts": "reasonr_postgres:reasonr_vault:reasonr_engine",
+				"roles": []string{"reasonr.platform.backup"},
+			})
+		}
+	}
 	if err := write("site.yml", plays, head); err != nil {
 		return nil, err
 	}
 	return files, nil
+}
+
+// AnsibleRestore writes restore.yml into out (beside site.yml): the role
+// restore on the PostgreSQL's first host with the restore's plan (plan 0042
+// §8) — the project into beside the environment, the point to, the
+// journal's replay from since through journalEnv, the tenants verified;
+// drill deletes it after its checks; check runs on the controller against
+// the restored engine (ENGINE) first.
+func AnsibleRestore(out, into, to, since, journalEnv string, tenants []string, drill bool, check string) (string, error) {
+	plays := []map[string]any{{
+		"name":  "the environment restored beside it",
+		"hosts": "reasonr_postgres[0]",
+		"roles": []string{"reasonr.platform.restore"},
+		"vars": map[string]any{"reasonr_restore": map[string]any{
+			"into": into, "to": to, "since": since, "journal_env": journalEnv, "tenants": tenants, "drill": drill, "port": 18080, "check": check,
+		}},
+	}}
+	data, err := yaml.Marshal(plays)
+	if err != nil {
+		return "", err
+	}
+	file := filepath.Join(out, "restore.yml")
+	return file, os.WriteFile(file, append([]byte("# Rendered by reasonr-deploy restore: do not edit.\n"), data...), 0o644)
+}
+
+// archivePath is the artifact's archive on the controller, "" — none.
+func archivePath(e *env.Environment) string {
+	if e.Artifact.Archive == "" {
+		return ""
+	}
+	return e.Path(e.Artifact.Archive)
+}
+
+// archiveSum is the archive's SHA-256: the description's, or of the file
+// the platform built.
+func archiveSum(e *env.Environment) string {
+	if e.Artifact.SHA256 != "" || e.Artifact.Archive == "" || strings.Contains(e.Artifact.Archive, "://") {
+		return e.Artifact.SHA256
+	}
+	f, err := os.Open(e.Path(e.Artifact.Archive))
+	if err != nil {
+		return ""
+	}
+	defer f.Close()
+	h := sha256.New()
+	if _, err := io.Copy(h, f); err != nil {
+		return ""
+	}
+	return hex.EncodeToString(h.Sum(nil))
+}
+
+// jumpArgs are the SSH arguments reaching host through its jump host.
+func jumpArgs(host env.Host) string {
+	user, addr, ok := strings.Cut(host.Jump, "@")
+	if !ok {
+		user, addr = host.User, host.Jump
+	}
+	args := "ssh -W %h:%p -q -o StrictHostKeyChecking=accept-new"
+	if h, p, ok := strings.Cut(addr, ":"); ok {
+		addr, args = h, args+" -p "+p
+	}
+	if host.Key != "" {
+		args += " -i " + host.Key
+	}
+	if user != "" {
+		addr = user + "@" + addr
+	}
+	return `-o ProxyCommand="` + args + " " + addr + `"`
+}
+
+// etcdHosts are Patroni's consensus: the cluster's hosts, and while they
+// are fewer than three, the other Linux services' hosts up to three, so a
+// two-member cluster keeps its quorum when one host goes.
+func etcdHosts(e *env.Environment, pg []string) []string {
+	hosts := append([]string(nil), pg...)
+	for _, name := range e.Names() {
+		d := e.Dependencies[name]
+		if d.Placement != env.Systemd {
+			continue
+		}
+		for _, h := range d.Hosts {
+			if len(hosts) < 3 && !slices.Contains(hosts, h) {
+				hosts = append(hosts, h)
+			}
+		}
+	}
+	return hosts
 }

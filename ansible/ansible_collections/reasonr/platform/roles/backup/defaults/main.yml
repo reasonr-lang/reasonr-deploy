@@ -1,0 +1,8 @@
+---
+# The backups, each on the first host of its part (first) or on every one
+# (PostgreSQL's: a Patroni replica's timer does nothing):
+# its script (templates/<name>.sh.j2) and its time.
+reasonr_backups:
+  - {name: postgres, group: reasonr_postgres, first: false, at: "*-*-* 02:00:00 UTC"}
+  - {name: vault, group: reasonr_vault, first: true, at: "*-*-* 02:15:00 UTC"}
+  - {name: logical, group: reasonr_engine, first: true, at: "*-*-* 02:30:00 UTC"}

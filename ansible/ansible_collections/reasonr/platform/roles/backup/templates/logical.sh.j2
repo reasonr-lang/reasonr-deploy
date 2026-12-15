@@ -1,0 +1,28 @@
+#!/bin/sh
+# {{ ansible_managed }}
+# Every tenant's export (reasonrd export, the canonical NDJSON) to the
+# bucket, kept a year.
+set -eu
+d=$(date -u +%Y-%m-%dT%H%M%SZ)
+out=/opt/reasonr/backup/out/logical
+mkdir -p "$out"
+set -a; . /opt/reasonr/backup/s3.env; set +a
+{% set service = 'engine-' ~ (reasonr_engine.roles.keys() | list | first | replace(',', '-')) %}
+for t in {{ reasonr_tenants | default(['default']) | join(' ') }}; do
+{% if backup_systemd %}
+  systemd-run --wait --pipe --collect -p DynamicUser=true -p RootDirectory=/opt/reasonr/engine/root \
+    -p "BindReadOnlyPaths=/opt/reasonr/engine/engine.yaml:/etc/reasonr/engine.yaml /opt/reasonr/engine/model:/model /opt/reasonr/engine/modules:/modules /etc/hosts /etc/resolv.conf" \
+    -p "BindPaths=$out:/backup" -p EnvironmentFile=/opt/reasonr/engine/env \
+    {{ reasonr_artifact.entrypoint }} export --model /model --config /etc/reasonr/engine.yaml --tenant "$t" --out "/backup/$t.ndjson"
+  mv "$out/$t.ndjson" "$out/$d.ndjson"
+  {{ backup_python }} {{ backup_scripts }}/upload.py "logical/$t" "$out/$d.ndjson"
+{% else %}
+  docker compose -f /opt/reasonr/engine/compose.yaml run --rm --no-deps -v "$out:/backup" {{ service }} \
+    export --model /model --config /etc/reasonr/engine.yaml --tenant "$t" --out "/backup/$t.ndjson"
+  mv "$out/$t.ndjson" "$out/$d.ndjson"
+  docker run --rm --env-file /opt/reasonr/backup/s3.env -v "$out:/out" \
+    {% for h in reasonr_extra_hosts | default([]) %}--add-host {{ h }} {% endfor %} \
+    reasonr-postgres:{{ reasonr_postgres.version }} python3 /backup/upload.py "logical/$t" "/out/$d.ndjson"
+{% endif %}
+  rm -f "$out/$d.ndjson"
+done

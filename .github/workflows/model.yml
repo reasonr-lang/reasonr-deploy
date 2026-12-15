@@ -44,3 +44,28 @@ jobs:
         run: cd "${{ inputs.dir }}" && "$GITHUB_WORKSPACE/.reasonr-deploy/ci/model.sh"
         env:
           BASE: ${{ github.base_ref }}
+
+  # The two compatibility checks of §5 (ci/compat.sh): in a pull request
+  # against its base branch, on a tag against the release before it.
+  compat:
+    if: github.event_name == 'pull_request' || startsWith(github.ref, 'refs/tags/')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - uses: actions/checkout@v7
+        with:
+          repository: tycheg/reasonr-deploy
+          ref: ${{ inputs.deploy-ref }}
+          path: .reasonr-deploy
+      - uses: actions/setup-go@v7
+        with:
+          go-version: ${{ inputs.go }}
+          cache: false
+      - name: the old and the new release together
+        run: |
+          if [ -n "$BASE" ]; then export OLD="origin/$BASE"; fi
+          cd "${{ inputs.dir }}" && "$GITHUB_WORKSPACE/.reasonr-deploy/ci/compat.sh"
+        env:
+          BASE: ${{ github.base_ref }}

@@ -1,0 +1,11 @@
+# {{ ansible_managed }}
+[Unit]
+Description=ReasonR backup: {{ item.0.name }}, daily
+
+[Timer]
+OnCalendar={{ item.0.at }}
+Persistent=true
+RandomizedDelaySec=300
+
+[Install]
+WantedBy=timers.target

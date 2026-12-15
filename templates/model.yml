@@ -34,3 +34,19 @@ reasonr-model:
   script:
     - rm -rf .reasonr-deploy && git clone -q --depth 1 --branch "$[[ inputs.deploy-ref ]]" "$[[ inputs.deploy-repo ]]" .reasonr-deploy
     - cd "$[[ inputs.dir ]]" && BASE="${CI_MERGE_REQUEST_TARGET_BRANCH_NAME:-}" "$CI_PROJECT_DIR/.reasonr-deploy/ci/model.sh"
+
+# The two compatibility checks of §5 (ci/compat.sh): on a tag against the
+# release before it, in a merge request against its target branch.
+reasonr-compat:
+  stage: $[[ inputs.stage ]]
+  image: $[[ inputs.image ]]
+  variables:
+    GIT_DEPTH: "0"
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+    - if: $CI_COMMIT_TAG
+  script:
+    - rm -rf .reasonr-deploy && git clone -q --depth 1 --branch "$[[ inputs.deploy-ref ]]" "$[[ inputs.deploy-repo ]]" .reasonr-deploy
+    - git fetch -q --tags origin
+    - if [ -n "${CI_MERGE_REQUEST_TARGET_BRANCH_NAME:-}" ]; then git fetch -q origin "$CI_MERGE_REQUEST_TARGET_BRANCH_NAME"; export OLD="origin/$CI_MERGE_REQUEST_TARGET_BRANCH_NAME"; fi
+    - cd "$[[ inputs.dir ]]" && "$CI_PROJECT_DIR/.reasonr-deploy/ci/compat.sh"
