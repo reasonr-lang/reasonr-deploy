@@ -57,7 +57,7 @@ type Artifact struct {
 	// entry point); /reasonrd by default.
 	Entrypoint string `yaml:"entrypoint"`
 	// Model is the model's sources the engine compiles at start, until it
-	// starts from a built program (roadmap item 33.1); relative to the
+	// starts from a built program (roadmap item 34.1); relative to the
 	// platform.
 	Model string `yaml:"model"`
 	// Files are images saved by docker save, loaded on the hosts where no
