@@ -1,0 +1,23 @@
+# {{ ansible_managed }}
+# The engine's floating address on one balancer host at a time: the one
+# whose HAProxy runs, the first in the inventory's order before the others.
+vrrp_script haproxy_runs {
+    script "/usr/bin/pidof haproxy"
+    interval 1
+    fall 2
+    rise 2
+}
+
+vrrp_instance engine {
+    state BACKUP
+    interface {{ ansible_default_ipv4.interface }}
+    virtual_router_id 51
+    priority {{ 150 - groups['reasonr_balancer'].index(inventory_hostname) }}
+    advert_int 1
+    virtual_ipaddress {
+        {{ reasonr_balancer.address }}
+    }
+    track_script {
+        haproxy_runs
+    }
+}

@@ -1,0 +1,32 @@
+# {{ ansible_managed }}
+# Before the engine's api instances (compiler plan 0046): a stopping
+# instance answers /readyz with 503 for its drain, so a check a second
+# takes it out before it closes; a request whose connection fails is sent
+# to another instance (a command carries its idempotency key).
+global
+    log stdout format raw local0
+    maxconn 20000
+
+defaults
+    mode http
+    log global
+    option httplog
+    timeout connect 2s
+    timeout client 60s
+    timeout server 60s
+    timeout tunnel 1h
+    option redispatch
+    retries 3
+    retry-on conn-failure empty-response response-timeout 502 503 504
+    option httpchk GET /readyz
+    default-server inter 1s fall 2 rise 2
+
+frontend engine
+    bind :{{ reasonr_balancer_port | default(8080) }}
+    default_backend engine
+
+backend engine
+    balance roundrobin
+{% for s in reasonr_balancer.servers %}
+    server engine-{{ loop.index }} {{ s }} check
+{% endfor %}

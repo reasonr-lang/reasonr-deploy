@@ -166,6 +166,25 @@ func Environment(e *env.Environment, manifest string) []Problem {
 	if e.Deploy != env.Kubernetes {
 		hosts(e, "engine", e.Engine.Hosts, errf)
 	}
+	if b := e.Balancer; b != nil {
+		switch {
+		case e.Deploy == env.Kubernetes:
+			errf("balancer: in Kubernetes the engine's Service balances: no balancer")
+		case b.Placement != env.Compose && b.Placement != env.Systemd:
+			errf("balancer: placement %q: compose or systemd", b.Placement)
+		case !supports(e.Deploy, b.Placement):
+			errf("balancer: placement %s with the engine on %s is not supported (plan 0042 §4)", b.Placement, e.Deploy)
+		}
+		if e.Deploy != env.Kubernetes {
+			hosts(e, "balancer", b.Hosts, errf)
+		}
+		if len(b.Hosts) > 1 && b.Address == "" {
+			errf("balancer: over %d hosts it needs the floating address keepalived keeps (address)", len(b.Hosts))
+		}
+		if b.Version == "" {
+			errf("balancer: no version")
+		}
+	}
 	vars, _ := needs.EnvVars(config)
 	for _, v := range vars {
 		if _, ok := e.Engine.Env[v]; !ok {

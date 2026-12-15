@@ -1,0 +1,22 @@
+---
+- name: HAProxy from the distribution
+  ansible.builtin.package:
+    name: haproxy
+    state: present
+  become: true
+
+- name: HAProxy's configuration
+  ansible.builtin.template:
+    src: haproxy.cfg.j2
+    dest: /etc/haproxy/haproxy.cfg
+    mode: "0644"
+    validate: haproxy -c -f %s
+  become: true
+  notify: Reload the balancer
+
+- name: HAProxy running
+  ansible.builtin.systemd_service:
+    name: haproxy
+    enabled: true
+    state: started
+  become: true

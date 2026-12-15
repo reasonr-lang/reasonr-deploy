@@ -81,3 +81,42 @@ func TestEtcdHosts(t *testing.T) {
 		t.Errorf("etcdHosts = %v, want vm1 vm3 vm2", got)
 	}
 }
+
+// TestBalancer: with a balancer before the engine (compiler plan 0046) the
+// api role runs as instances on ports of their own, the balancer lists
+// them, the engine's name resolves to the balancer, and the balancer's
+// play comes before the engine's, which restarts one process at a time.
+func TestBalancer(t *testing.T) {
+	e, err := env.Load("../check/testdata/platform", "staging")
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.Engine.Roles = map[string]int{"api": 2, "timers,dispatch": 1}
+	e.Balancer = &env.Balancer{Placement: env.Compose, Hosts: e.Engine.Hosts, Version: "3.2"}
+	procs := Processes(e)
+	var names []string
+	for _, p := range procs {
+		names = append(names, p.Name+p.Listen)
+	}
+	if want := []string{"engine-api-1:18081", "engine-api-2:18082", "engine-timers-dispatch:8082"}; !slices.Equal(names, want) {
+		t.Fatalf("the processes %v, want %v", names, want)
+	}
+	out := t.TempDir()
+	if _, err := Ansible(e, out); err != nil {
+		t.Fatal(err)
+	}
+	vars, _ := os.ReadFile(filepath.Join(out, "group_vars/all.yml"))
+	for _, want := range []string{"reasonr_balancer:", "192.168.5.15:18081", "192.168.5.15:18082", "engine:192.168.5.15"} {
+		if !strings.Contains(string(vars), want) {
+			t.Errorf("no %q in the variables:\n%s", want, vars)
+		}
+	}
+	site, _ := os.ReadFile(filepath.Join(out, "site.yml"))
+	if b, en := strings.Index(string(site), "reasonr.platform.balancer"), strings.Index(string(site), "reasonr.platform.engine"); b < 0 || b > en {
+		t.Errorf("the balancer's play not before the engine's:\n%s", site)
+	}
+	inv, _ := os.ReadFile(filepath.Join(out, "inventory.yml"))
+	if !strings.Contains(string(inv), "reasonr_balancer:") {
+		t.Errorf("no balancer group:\n%s", inv)
+	}
+}

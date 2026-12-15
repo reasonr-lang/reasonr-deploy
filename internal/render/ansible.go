@@ -237,7 +237,15 @@ func ExtraHosts(e *env.Environment) []string {
 			}
 		}
 	}
-	if a := addr(e.Engine.Hosts); a != "" {
+	engineAt := addr(e.Engine.Hosts)
+	if b := e.Balancer; b != nil {
+		// The engine is reached through its balancer (compiler plan 0046).
+		engineAt = b.Address
+		if engineAt == "" {
+			engineAt = addr(b.Hosts)
+		}
+	}
+	if a := engineAt; a != "" {
 		out = append(out, "engine:"+a)
 		if h := hostOf(e.Domains.App); h != "" {
 			out = append(out, h+":"+a)
@@ -246,6 +254,47 @@ func ExtraHosts(e *env.Environment) []string {
 	if d := e.Dependencies["keycloak"]; d != nil {
 		if h, a := hostOf(e.Domains.SSO), addr(d.Hosts); h != "" && a != "" {
 			out = append(out, h+":"+a)
+		}
+	}
+	return out
+}
+
+// Process is one of the engine's processes on a host: a role, or one
+// instance of an api role behind the balancer, each on a port of its own.
+type Process struct {
+	Name     string `yaml:"name"`     // engine-api-1: the Compose service and the unit (reasonr-<name>)
+	Roles    string `yaml:"roles"`    // --roles; "all" — every role
+	Listen   string `yaml:"listen"`   // --listen; "" — the configuration's address
+	Port     int    `yaml:"port"`     // where its /readyz answers on the host
+	API      bool   `yaml:"api"`      // it serves the API
+	Replicas int    `yaml:"replicas"` // Compose's replicas of a role that does not serve the API
+}
+
+// Processes are the engine's processes on each host, in the order they
+// restart one at a time (compiler plan 0046): without a balancer a role
+// each, the API at the configuration's 8080; with one, an api role's
+// instances on 18081 and on, the balancer before them.
+func Processes(e *env.Environment) []Process {
+	roles := e.RoleNames()
+	var out []Process
+	for i, r := range roles {
+		key := r
+		if key == "" {
+			key = "all"
+		}
+		base := "engine-" + strings.ReplaceAll(key, ",", "-")
+		n := e.Engine.Roles[r]
+		switch {
+		case env.Serves(r) && e.Balancer != nil:
+			for j, port := range env.APIPorts(max(n, 1)) {
+				out = append(out, Process{Name: fmt.Sprintf("%s-%d", base, j+1), Roles: key, Listen: fmt.Sprintf(":%d", port), Port: port, API: true})
+			}
+		case env.Serves(r):
+			out = append(out, Process{Name: base, Roles: key, Port: Ports["engine"], API: true})
+		default:
+			// A process without the api role serves its health at a port of
+			// its own (several on one host).
+			out = append(out, Process{Name: base, Roles: key, Listen: fmt.Sprintf(":%d", 8081+i), Port: 8081 + i, Replicas: max(n, 1)})
 		}
 	}
 	return out
@@ -279,6 +328,9 @@ func Ansible(e *env.Environment, out string) ([]string, error) {
 	groups := map[string][]string{}
 	if !hostedOnly {
 		groups["engine"] = e.Engine.Hosts
+		if e.Balancer != nil {
+			groups["balancer"] = e.Balancer.Hosts
+		}
 	}
 	for _, name := range e.Names() {
 		d := e.Dependencies[name]
@@ -394,10 +446,12 @@ func Ansible(e *env.Environment, out string) ([]string, error) {
 	for k, v := range e.Engine.Env {
 		envVars[k] = refRe.ReplaceAllString(v, "{{ reasonr_$1['$2'] }}")
 	}
+	procs := Processes(e)
 	vars["reasonr_engine"] = map[string]any{
-		"env":    envVars,
-		"mode":   e.Deploy,
-		"roles":  roles,
+		"env":       envVars,
+		"mode":      e.Deploy,
+		"processes": procs,
+		"roles":     roles,
 		"config": string(config),
 		"model":  e.Path(e.Artifact.Model),
 	}
@@ -449,6 +503,17 @@ func Ansible(e *env.Environment, out string) ([]string, error) {
 		sv[n] = l
 	}
 	vars["reasonr_secrets"] = sv
+	if b := e.Balancer; b != nil && !hostedOnly {
+		var servers []string
+		for _, h := range e.Engine.Hosts {
+			for _, p := range procs {
+				if p.API {
+					servers = append(servers, fmt.Sprintf("%s:%d", e.Inventory.Hosts[h].Address, p.Port))
+				}
+			}
+		}
+		vars["reasonr_balancer"] = map[string]any{"mode": b.Placement, "version": b.Version, "address": b.Address, "servers": servers}
+	}
 	if pgPatroni {
 		d := e.Dependencies["postgres"]
 		v, _ := strconv.Atoi(d.Version)
@@ -525,6 +590,13 @@ func Ansible(e *env.Environment, out string) ([]string, error) {
 				"roles": []string{"reasonr.platform." + name},
 			})
 		}
+	}
+	if e.Balancer != nil && !hostedOnly {
+		plays = append(plays, map[string]any{
+			"name":  "the balancer",
+			"hosts": "reasonr_balancer",
+			"roles": []string{"reasonr.platform.balancer"},
+		})
 	}
 	if !hostedOnly {
 		plays = append(plays, map[string]any{

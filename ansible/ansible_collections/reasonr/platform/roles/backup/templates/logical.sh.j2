@@ -7,7 +7,7 @@ d=$(date -u +%Y-%m-%dT%H%M%SZ)
 out=/opt/reasonr/backup/out/logical
 mkdir -p "$out"
 set -a; . /opt/reasonr/backup/s3.env; set +a
-{% set service = 'engine-' ~ (reasonr_engine.roles.keys() | list | first | replace(',', '-')) %}
+{% set service = reasonr_engine.processes[0].name %}
 for t in {{ reasonr_tenants | default(['default']) | join(' ') }}; do
 {% if backup_systemd %}
   systemd-run --wait --pipe --collect -p DynamicUser=true -p RootDirectory=/opt/reasonr/engine/root \

@@ -44,8 +44,49 @@ type Environment struct {
 	Tenants     []string               `yaml:"tenants"`
 	// Backup is the targets of plan 0042 §8.
 	Backup Backup `yaml:"backup"`
+	// Balancer is the balancer before the engine's api role on hosts;
+	// nil — none, the api role on one instance per host at the
+	// configuration's address.
+	Balancer *Balancer `yaml:"balancer"`
 
 	Inventory *Inventory `yaml:"-"`
+}
+
+// Balancer is HAProxy before the engine's api role on hosts (compiler
+// plan 0046): it sends a request to an instance whose /readyz answers, so
+// that a rolling update takes one instance out at a time without a failed
+// request; over two hosts or more keepalived keeps its floating address on
+// one of them.
+type Balancer struct {
+	Placement string   `yaml:"placement"`
+	Hosts     []string `yaml:"hosts"`
+	Version   string   `yaml:"version"`
+	// Address is the floating address; one host — none, the host's own.
+	Address string `yaml:"address"`
+}
+
+// APIPorts are the ports of a host's instances of an api role behind the
+// balancer: 18081 and on.
+func APIPorts(count int) []int {
+	ports := make([]int, count)
+	for i := range ports {
+		ports[i] = 18081 + i
+	}
+	return ports
+}
+
+// Serves reports whether a role (its names joined by commas, or "" — all)
+// serves the API.
+func Serves(role string) bool {
+	if role == "" || role == "all" {
+		return true
+	}
+	for _, r := range strings.Split(role, ",") {
+		if r == "api" {
+			return true
+		}
+	}
+	return false
 }
 
 // Artifact is the release built once: the image and the archive by hash.

@@ -24,7 +24,7 @@
 - name: The migration first, once, before any process starts (plan 0042 §3.3)
   ansible.builtin.command: >-
     docker compose -f /opt/reasonr/engine/compose.yaml run --rm --no-deps
-    {{ 'engine-' + (reasonr_engine.roles | list | first | replace(',', '-')) }}
+    {{ reasonr_engine.processes[0].name }}
     migrate --model /model --config /etc/reasonr/engine.yaml
   become: true
   # Its output is the same with or without a change; a drift check
@@ -42,7 +42,7 @@
 
 - name: Ready (/readyz names what is missing)
   ansible.builtin.uri:
-    url: "http://{{ reasonr_address }}:8080/readyz"
+    url: "http://{{ reasonr_address }}:{{ (reasonr_engine.processes | selectattr('api') | first).port }}/readyz"
     return_content: true
   register: ready
   until: ready.status == 200

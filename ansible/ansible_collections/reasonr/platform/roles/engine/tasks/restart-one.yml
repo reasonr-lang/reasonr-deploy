@@ -1,0 +1,16 @@
+---
+- name: "Restart {{ process.name }}"
+  ansible.builtin.command: >-
+    {{ ('docker compose -f /opt/reasonr/engine/compose.yaml restart ' ~ process.name) if reasonr_engine.mode == 'compose'
+       else ('systemctl restart reasonr-' ~ process.name) }}
+  become: true
+  changed_when: true
+
+- name: "{{ process.name }} ready"
+  ansible.builtin.uri:
+    url: "http://{{ reasonr_address }}:{{ process.port }}/readyz"
+  register: ready
+  until: ready.status == 200
+  retries: 90
+  delay: 1
+  when: process.api

@@ -4,20 +4,20 @@
 # starts from a built program.
 name: reasonr-engine
 services:
-{% for role, count in reasonr_engine.roles.items() %}
-  engine-{{ role | replace(',', '-') }}:
+{% for p in reasonr_engine.processes %}
+  {{ p.name }}:
     image: {{ reasonr_artifact.image }}
     restart: unless-stopped
     extra_hosts: {{ reasonr_extra_hosts | default([]) | to_json }}
-    command: ["serve", "--model", "/model", "--config", "/etc/reasonr/engine.yaml"{% if role != 'all' %}, "--roles", "{{ role }}"{% endif %}]
+    command: ["serve", "--model", "/model", "--config", "/etc/reasonr/engine.yaml"{% if p.roles != 'all' %}, "--roles", "{{ p.roles }}"{% endif %}{% if p.listen %}, "--listen", "{{ p.listen }}"{% endif %}]
 {% set modules = [] %}
 {% for m in reasonr_modules | default([]) %}{% set _ = modules.append(m.path + '=/modules/' + loop.index0 | string) %}{% endfor %}
     environment: {{ reasonr_engine.env | default({}) | combine({'REASONR_MODULES': modules | join(';')}) | to_json }}
     volumes: ["/opt/reasonr/engine/engine.yaml:/etc/reasonr/engine.yaml:ro", "/opt/reasonr/engine/model:/model:ro", "/opt/reasonr/engine/modules:/modules:ro"]
-{% if role == 'all' or 'api' in role.split(',') %}
-    ports: ["8080:8080"]
+{% if p.api %}
+    ports: ["{{ p.port }}:{{ p.port }}"]
 {% else %}
-    deploy: {replicas: {{ count }}}
+    deploy: {replicas: {{ p.replicas }}}
 {% endif %}
 {% endfor %}
 {% for name, svc in (reasonr_services | default({})).items() %}
