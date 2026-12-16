@@ -20,4 +20,7 @@
   until: ready.status == 200
   retries: 90
   delay: 1
-  when: process.api and recreated is changed
+  # An instance of the role with state is ready once caught up with the
+  # others; one made new (the first start) waits for none: its cluster
+  # forms of all of them.
+  when: (process.api or process.state) and recreated is changed

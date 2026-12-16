@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -380,6 +381,12 @@ func Kubernetes(e *env.Environment, out string, g GitOps) ([]string, error) {
 		})
 		envs = append(envs, map[string]any{"name": k, "value": v})
 	}
+	// The role with state (compiler plan 0046): a StatefulSet whose pods
+	// every engine process reaches by their names in its headless Service.
+	stateRole := e.StateRoleName()
+	if stateRole != "" {
+		envs = append(envs, map[string]any{"name": "REASONR_MEMBERS", "value": stateMembers(e, ns)})
+	}
 	container := func(args ...string) map[string]any {
 		return map[string]any{"name": "engine", "image": image, "imagePullPolicy": "IfNotPresent",
 			"args": append(args, "--config", "/etc/reasonr/engine.yaml", "--model", "/model"), "env": envs,
@@ -417,9 +424,16 @@ func Kubernetes(e *env.Environment, out string, g GitOps) ([]string, error) {
 		labels := map[string]any{"app": "engine", "role": strings.ReplaceAll(r, ",", "-")}
 		c := container("serve", "--roles", r)
 		c["ports"] = []any{map[string]any{"containerPort": Ports["engine"]}}
+		if stateRole != "" {
+			c["env"] = append(slices.Clone(envs), map[string]any{"name": "REASONR_ROLE", "value": r})
+		}
 		probe := map[string]any{"httpGet": map[string]any{"path": "/readyz", "port": Ports["engine"]}, "periodSeconds": 5, "failureThreshold": 60}
 		c["readinessProbe"] = probe
 		c["livenessProbe"] = map[string]any{"httpGet": map[string]any{"path": "/healthz", "port": Ports["engine"]}, "periodSeconds": 10, "initialDelaySeconds": 60}
+		if st := e.Engine.State[r]; st != nil {
+			docs = append(docs, stateSet(meta, name, labels, c, volumes, st, replicas(e.Engine.Roles[r]))...)
+			continue
+		}
 		m := meta(name, 4)
 		m["labels"] = labels
 		docs = append(docs, map[string]any{"apiVersion": "apps/v1", "kind": "Deployment", "metadata": m,
@@ -436,6 +450,13 @@ func Kubernetes(e *env.Environment, out string, g GitOps) ([]string, error) {
 			docs = append(docs, map[string]any{"apiVersion": "policy/v1", "kind": "PodDisruptionBudget", "metadata": meta(name, 4),
 				"spec": map[string]any{"maxUnavailable": 1, "selector": map[string]any{"matchLabels": labels}}})
 		}
+	}
+	// A kind's own steps after the rollout (engine.after), in order.
+	for i, cmd := range e.Engine.After {
+		docs = append(docs, map[string]any{"apiVersion": "batch/v1", "kind": "Job", "metadata": map[string]any{"name": fmt.Sprintf("engine-after-%d", i+1), "namespace": ns,
+			"annotations": map[string]any{"argocd.argoproj.io/hook": "PostSync", "argocd.argoproj.io/sync-wave": strconv.Itoa(i), "argocd.argoproj.io/hook-delete-policy": "BeforeHookCreation"}},
+			"spec": map[string]any{"backoffLimit": 20, "template": map[string]any{"spec": map[string]any{"restartPolicy": "OnFailure",
+				"containers": []any{container(cmd...)}, "volumes": volumes}}}})
 	}
 	// The engine's Service in the first wave: Keycloak's realm reaches the
 	// engine's phone provider by it, and its name resolves before the
@@ -761,4 +782,53 @@ func subscriptionParameters(from string) map[string]any {
 func pgMajor(version string) int {
 	n, _ := strconv.Atoi(version)
 	return n
+}
+
+// stateMembers are the instances of the role with state by their pods'
+// names in its headless Service: "1=engine-node-0.engine-node.<ns>.svc.cluster.local,…".
+func stateMembers(e *env.Environment, ns string) string {
+	r := e.StateRoleName()
+	name := "engine-" + r
+	parts := make([]string, e.Engine.Roles[r])
+	for i := range parts {
+		parts[i] = fmt.Sprintf("%d=%s-%d.%s.%s.svc.cluster.local", i+1, name, i, name, ns)
+	}
+	return strings.Join(parts, ",")
+}
+
+// stateSet is a role with state (compiler plan 0046): a StatefulSet whose
+// pods start together (a cluster forms of all of them) and update one at a
+// time, the highest first, each ready — caught up — before the next; a
+// claim each for REASONR_STATE; the headless Service that names them,
+// resolved before they are ready; at most one away for a node's
+// maintenance. A pod finds its number by its name (REASONR_MEMBERS).
+func stateSet(meta func(string, int) map[string]any, name string, labels map[string]any, c map[string]any, volumes []any, st *env.StateRole, replicas int) []any {
+	c["env"] = append(c["env"].([]any), map[string]any{"name": "REASONR_STATE", "value": "/var/lib/reasonr"})
+	c["volumeMounts"] = append(slices.Clone(c["volumeMounts"].([]any)), map[string]any{"name": "state", "mountPath": "/var/lib/reasonr"})
+	var ports []any
+	for i, p := range st.Ports {
+		c["ports"] = append(c["ports"].([]any), map[string]any{"containerPort": p})
+		ports = append(ports, map[string]any{"name": fmt.Sprintf("state-%d", i+1), "port": p, "targetPort": p})
+	}
+	size := st.Volume
+	if size == "" {
+		size = "1Gi"
+	}
+	m := meta(name, 4)
+	m["labels"] = labels
+	svc := meta(name, 4)
+	return []any{
+		map[string]any{"apiVersion": "v1", "kind": "Service", "metadata": svc,
+			"spec": map[string]any{"clusterIP": "None", "publishNotReadyAddresses": true, "selector": labels, "ports": ports}},
+		map[string]any{"apiVersion": "apps/v1", "kind": "StatefulSet", "metadata": m,
+			"spec": map[string]any{"serviceName": name, "replicas": replicas, "podManagementPolicy": "Parallel",
+				"updateStrategy": map[string]any{"type": "RollingUpdate"},
+				"selector":       map[string]any{"matchLabels": labels},
+				"template": map[string]any{"metadata": map[string]any{"labels": labels},
+					"spec": map[string]any{"containers": []any{c}, "volumes": volumes, "terminationGracePeriodSeconds": 30}},
+				"volumeClaimTemplates": []any{map[string]any{"metadata": map[string]any{"name": "state"},
+					"spec": map[string]any{"accessModes": []any{"ReadWriteOnce"}, "resources": map[string]any{"requests": map[string]any{"storage": size}}}}}}},
+		map[string]any{"apiVersion": "policy/v1", "kind": "PodDisruptionBudget", "metadata": meta(name, 4),
+			"spec": map[string]any{"maxUnavailable": 1, "selector": map[string]any{"matchLabels": labels}}},
+	}
 }

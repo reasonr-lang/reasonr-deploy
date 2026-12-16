@@ -346,3 +346,73 @@ func TestKubernetesMajorUpdate(t *testing.T) {
 		t.Errorf("Argo CD turns the selector back:\n%s", a)
 	}
 }
+
+// A role with state (compiler plan 0046): in Kubernetes a StatefulSet
+// whose pods start together and update one at a time, a claim each, the
+// headless Service naming them; every engine process told its role and
+// the instances; the steps after the rollout hooks after the sync. On
+// hosts its instances one at a time, the first start waiting for none.
+func TestStateRole(t *testing.T) {
+	e, err := env.Load("../check/testdata/platform", "staging-k8s")
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.Engine.Roles = map[string]int{"api": 2, "node": 3}
+	e.Engine.State = map[string]*env.StateRole{"node": {Ports: []int{7100, 7200}, Volume: "2Gi"}}
+	e.Engine.After = [][]string{{"cluster", "upgrade"}}
+	out := t.TempDir()
+	if _, err := Kubernetes(e, out, GitOps{Repo: "https://git.example.com/acme/gitops", Path: "k8s"}); err != nil {
+		t.Fatal(err)
+	}
+	engine, _ := os.ReadFile(filepath.Join(out, "env/40-engine.yaml"))
+	for _, w := range []string{"kind: StatefulSet", "podManagementPolicy: Parallel", "serviceName: engine-node", "clusterIP: None",
+		"publishNotReadyAddresses: true", "storage: 2Gi", "mountPath: /var/lib/reasonr", "name: REASONR_STATE", "containerPort: 7100",
+		"value: 1=engine-node-0.engine-node.reasonr-staging-k8s.svc.cluster.local,2=engine-node-1.engine-node.reasonr-staging-k8s.svc.cluster.local,3=engine-node-2",
+		"name: REASONR_ROLE", "value: node", "value: api", "name: engine-after-1", "argocd.argoproj.io/hook: PostSync", "- upgrade"} {
+		if !strings.Contains(string(engine), w) {
+			t.Errorf("no %q in the engine's resources", w)
+		}
+	}
+	if strings.Count(string(engine), "kind: StatefulSet") != 1 || strings.Count(string(engine), "kind: Deployment") != 1 {
+		t.Errorf("a StatefulSet for node and a Deployment for api:\n%s", engine)
+	}
+
+	for _, mode := range []string{env.Compose, env.Systemd} {
+		h, err := env.Load("../check/testdata/platform", "staging")
+		if err != nil {
+			t.Fatal(err)
+		}
+		h.Deploy = mode
+		h.Engine.Roles = map[string]int{"api": 1, "node": 3}
+		h.Engine.State = map[string]*env.StateRole{"node": {Ports: []int{7100, 7200}}}
+		h.Engine.After = [][]string{{"cluster", "upgrade"}}
+		if mode == env.Systemd {
+			for i, n := range []string{"n1", "n2", "n3"} {
+				h.Inventory.Hosts[n] = env.Host{Address: "10.0.1." + string(rune('1'+i))}
+			}
+			h.Engine.State["node"].Hosts = []string{"n1", "n2", "n3"}
+		}
+		hout := t.TempDir()
+		if _, err := Ansible(h, hout); err != nil {
+			t.Fatal(err)
+		}
+		vars, _ := os.ReadFile(filepath.Join(hout, "group_vars/all.yml"))
+		inv, _ := os.ReadFile(filepath.Join(hout, "inventory.yml"))
+		site, _ := os.ReadFile(filepath.Join(hout, "site.yml"))
+		wants := map[string][]string{
+			env.Compose: {"REASONR_MEMBERS: 1=engine-node-1,2=engine-node-2,3=engine-node-3", "name: engine-node-3", "volume: engine-node-2", "REASONR_MEMBER: \"3\""},
+			env.Systemd: {"REASONR_MEMBERS: 1=10.0.1.1,2=10.0.1.2,3=10.0.1.3", "REASONR_STATE: /var/lib/reasonr-engine-node", "- n3"},
+		}[mode]
+		for _, w := range wants {
+			if !strings.Contains(string(vars)+string(inv), w) {
+				t.Errorf("%s: no %q:\n%s", mode, w, vars)
+			}
+		}
+		if !strings.Contains(string(site), "tasks_from: after.yml") {
+			t.Errorf("%s: no steps after the rollout:\n%s", mode, site)
+		}
+		if mode == env.Systemd && !strings.Contains(string(inv), "n2: null") {
+			t.Errorf("the state hosts are not the engine's:\n%s", inv)
+		}
+	}
+}

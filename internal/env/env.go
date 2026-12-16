@@ -122,6 +122,36 @@ type Engine struct {
 	// Env are the variables the configuration reads (dsn_env, token_env,
 	// key_env…): text with ${connections.<part>} and ${secrets.<name>}.
 	Env map[string]string `yaml:"env"`
+	// State are the roles with state (compiler plan 0046), a kind's own:
+	// each instance keeps a directory that outlives it and knows the
+	// others, and an update takes one instance at a time, each ready
+	// (caught up) before the next. Every engine process is given
+	// REASONR_ROLE (its role) and REASONR_MEMBERS (the instances of the
+	// role with state, "1=host,2=host,…"); an instance REASONR_MEMBER (its
+	// number, from 1) and REASONR_STATE (its directory).
+	State map[string]*StateRole `yaml:"state"`
+	// After are reasonrd commands run once after a rollout, in order: a
+	// kind's own step (an engine that changes its program in place).
+	After [][]string `yaml:"after"`
+}
+
+// StateRole is a role with state.
+type StateRole struct {
+	// Ports are the ports its instances reach each other at.
+	Ports []int `yaml:"ports"`
+	// Volume is an instance's claim in Kubernetes: 1Gi by default.
+	Volume string `yaml:"volume"`
+	// Hosts are its hosts on Linux services: an instance on each, numbered
+	// in this order; in Compose and Kubernetes engine.roles counts them.
+	Hosts []string `yaml:"hosts"`
+}
+
+// StateRoleName is the role with state; "" — none.
+func (e *Environment) StateRoleName() string {
+	for r := range e.Engine.State {
+		return r
+	}
+	return ""
 }
 
 // Migration limits a release's migration (compiler plan 0046).

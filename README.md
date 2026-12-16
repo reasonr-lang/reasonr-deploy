@@ -37,6 +37,15 @@ connections:
 
 `reasonr-deploy check` refuses a description that deploys a dependency the engine does not use or misses one it does, uses an adapter the manifest does not link, places a dependency where the engine's way cannot reach it (plan 0042 §4), names a host the inventory lacks, spreads a PostgreSQL cluster of Linux services over distributions (its replicas are physical copies), leaves a variable the engine reads unset, or names a secret `secrets.yaml` does not; it warns of a version outside the release's support matrix.
 
+**A role with state** (compiler plan 0046): an engine kind may run a role whose processes keep state, `engine.state` names it with the ports its instances reach each other at. Each instance keeps a directory that outlives it — a StatefulSet's claim in Kubernetes (`volume`, 1Gi by default), a volume in Compose, a `StateDirectory` on Linux services (an instance on each of its `hosts`) — and is updated one at a time, each ready (caught up with the others) before the next; at the first start the instances start together and wait for none. Every engine process is given `REASONR_ROLE` (its role) and `REASONR_MEMBERS` (the instances, `1=host,2=host,…`), an instance `REASONR_MEMBER` and `REASONR_STATE`. `engine.after` are `reasonrd` commands run once after the rollout, in order — a kind's own step (a hook after Argo CD's sync, a play after the engine's):
+
+```yaml
+engine:
+  roles: {api: 2, node: 3}
+  state: {node: {ports: [7100, 7200], volume: 2Gi}}
+  after: [[cluster, upgrade]]       # each with --config and --model
+```
+
 In the Compose way every container resolves the dependencies by their names (`postgres`, `vault`, `keycloak`, `s3`) and the environment's domains through `extra_hosts`, so an environment's `engine.yaml` names them the same on any host.
 
 ## Applying

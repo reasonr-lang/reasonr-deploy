@@ -19,6 +19,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -281,6 +282,14 @@ type Process struct {
 	Port     int    `yaml:"port"`     // where its /readyz answers on the host
 	API      bool   `yaml:"api"`      // it serves the API
 	Replicas int    `yaml:"replicas"` // Compose's replicas of a role that does not serve the API
+	// Hosts are the hosts it runs on.
+	Hosts []string `yaml:"hosts"`
+	// State: an instance of the role with state (compiler plan 0046): its
+	// directory outlives it (Compose: the volume Volume; Linux services:
+	// its StateDirectory); Env its number and directory.
+	State  bool              `yaml:"state"`
+	Volume string            `yaml:"volume"`
+	Env    map[string]string `yaml:"env"`
 }
 
 // Processes are the engine's processes on each host, in the order they
@@ -290,13 +299,40 @@ type Process struct {
 func Processes(e *env.Environment) []Process {
 	roles := e.RoleNames()
 	var out []Process
+	// The role with state first (compiler plan 0046): its instances one at
+	// a time, each caught up before the next; then the others.
+	if sr := e.StateRoleName(); sr != "" {
+		st, base := e.Engine.State[sr], "engine-"+sr
+		if e.Deploy == env.Systemd {
+			for i, h := range st.Hosts {
+				out = append(out, Process{Name: base, Roles: sr, Listen: fmt.Sprintf(":%d", 8101), Port: 8101, Hosts: []string{h}, State: true,
+					Env: map[string]string{"REASONR_ROLE": sr, "REASONR_MEMBER": strconv.Itoa(i + 1), "REASONR_STATE": "/var/lib/reasonr-" + base}})
+			}
+		} else {
+			for i := range e.Engine.Roles[sr] {
+				name := fmt.Sprintf("%s-%d", base, i+1)
+				out = append(out, Process{Name: name, Roles: sr, Listen: fmt.Sprintf(":%d", 8101+i), Port: 8101 + i, Hosts: e.Engine.Hosts, State: true, Volume: name,
+					Env: map[string]string{"REASONR_ROLE": sr, "REASONR_MEMBER": strconv.Itoa(i + 1), "REASONR_STATE": "/var/lib/reasonr"}})
+			}
+		}
+	}
+	role := func(key string) map[string]string {
+		if e.StateRoleName() == "" {
+			return nil
+		}
+		return map[string]string{"REASONR_ROLE": key}
+	}
 	for i, r := range roles {
+		if _, state := e.Engine.State[r]; state {
+			continue
+		}
 		key := r
 		if key == "" {
 			key = "all"
 		}
 		base := "engine-" + strings.ReplaceAll(key, ",", "-")
 		n := e.Engine.Roles[r]
+		at := len(out)
 		switch {
 		case env.Serves(r) && e.Balancer != nil:
 			for j, port := range env.APIPorts(max(n, 1)) {
@@ -309,8 +345,30 @@ func Processes(e *env.Environment) []Process {
 			// its own (several on one host).
 			out = append(out, Process{Name: base, Roles: key, Listen: fmt.Sprintf(":%d", 8081+i), Port: 8081 + i, Replicas: max(n, 1)})
 		}
+		for j := at; j < len(out); j++ {
+			out[j].Hosts, out[j].Env = e.Engine.Hosts, role(key)
+		}
 	}
 	return out
+}
+
+// StateMembers are the instances of the role with state as every engine
+// process reaches them: "1=engine-node-1,…" in Compose (its services),
+// "1=10.0.0.1,…" on Linux services (its hosts' addresses); "" — no role
+// with state.
+func StateMembers(e *env.Environment) string {
+	var parts []string
+	for _, p := range Processes(e) {
+		if !p.State {
+			continue
+		}
+		host := p.Name
+		if e.Deploy == env.Systemd {
+			host = e.Inventory.Hosts[p.Hosts[0]].Address
+		}
+		parts = append(parts, p.Env["REASONR_MEMBER"]+"="+host)
+	}
+	return strings.Join(parts, ",")
 }
 
 func hostOf(u string) string {
@@ -341,6 +399,14 @@ func Ansible(e *env.Environment, out string) ([]string, error) {
 	groups := map[string][]string{}
 	if !hostedOnly {
 		groups["engine"] = e.Engine.Hosts
+		// The hosts of the role with state run the engine too.
+		if sr := e.StateRoleName(); sr != "" {
+			for _, h := range e.Engine.State[sr].Hosts {
+				if !slices.Contains(groups["engine"], h) {
+					groups["engine"] = append(slices.Clone(groups["engine"]), h)
+				}
+			}
+		}
 		if e.Balancer != nil {
 			groups["balancer"] = e.Balancer.Hosts
 		}
@@ -467,6 +533,9 @@ func Ansible(e *env.Environment, out string) ([]string, error) {
 	for k, v := range e.Engine.Env {
 		envVars[k] = refRe.ReplaceAllString(v, "{{ reasonr_$1['$2'] }}")
 	}
+	if m := StateMembers(e); m != "" {
+		envVars["REASONR_MEMBERS"] = m
+	}
 	procs := Processes(e)
 	refuse := int64(0)
 	if m := e.Engine.Migration; m != nil {
@@ -477,6 +546,7 @@ func Ansible(e *env.Environment, out string) ([]string, error) {
 		"env":         envVars,
 		"mode":        e.Deploy,
 		"processes":   procs,
+		"after":       e.Engine.After,
 		"roles":       roles,
 		"config":      string(config),
 		"model":       e.Path(e.Artifact.Model),
@@ -635,6 +705,19 @@ func Ansible(e *env.Environment, out string) ([]string, error) {
 			"hosts":  "reasonr_engine",
 			"serial": 1,
 			"roles":  []string{"reasonr.platform.engine"},
+		})
+	}
+	// A kind's own steps after the rollout (engine.after), once every host
+	// has the release.
+	if len(e.Engine.After) > 0 && !hostedOnly {
+		plays = append(plays, map[string]any{
+			"name":  "the engine's steps after the rollout",
+			"hosts": "reasonr_engine[0]",
+			"tasks": []any{
+				map[string]any{"name": "This host's processes", "ansible.builtin.set_fact": map[string]any{
+					"engine_processes": "{{ reasonr_engine.processes | selectattr('hosts', 'contains', inventory_hostname) | list }}"}},
+				map[string]any{"name": "The steps", "ansible.builtin.include_role": map[string]any{"name": "reasonr.platform.engine", "tasks_from": "after.yml"}},
+			},
 		})
 	}
 	// The balancer after the engine: a layout gaining it frees the port of

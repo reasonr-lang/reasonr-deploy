@@ -13,4 +13,6 @@
   until: ready.status == 200
   retries: 90
   delay: 1
-  when: process.api
+  # An instance of the role with state is ready once caught up with the
+  # others: one that was not running (the first start) waits for none.
+  when: process.api or process.state and (process.name in (engine_running | default([])))

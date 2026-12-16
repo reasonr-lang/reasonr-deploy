@@ -4,7 +4,7 @@
 # starts from a built program.
 name: reasonr-engine
 services:
-{% for p in reasonr_engine.processes %}
+{% for p in engine_processes %}
   {{ p.name }}:
     image: {{ reasonr_artifact.image }}
     restart: unless-stopped
@@ -12,9 +12,14 @@ services:
     command: ["serve", "--model", "/model", "--config", "/etc/reasonr/engine.yaml"{% if p.roles != 'all' %}, "--roles", "{{ p.roles }}"{% endif %}{% if p.listen %}, "--listen", "{{ p.listen }}"{% endif %}]
 {% set modules = [] %}
 {% for m in reasonr_modules | default([]) %}{% set _ = modules.append(m.path + '=/modules/' + loop.index0 | string) %}{% endfor %}
-    environment: {{ reasonr_engine.env | default({}) | combine({'REASONR_MODULES': modules | join(';')}) | to_json }}
-    volumes: ["/opt/reasonr/engine/engine.yaml:/etc/reasonr/engine.yaml:ro", "/opt/reasonr/engine/model:/model:ro", "/opt/reasonr/engine/modules:/modules:ro"]
-{% if p.api %}
+    environment: {{ reasonr_engine.env | default({}) | combine({'REASONR_MODULES': modules | join(';')}) | combine(p.env | default({}, true)) | to_json }}
+    volumes: ["/opt/reasonr/engine/engine.yaml:/etc/reasonr/engine.yaml:ro", "/opt/reasonr/engine/model:/model:ro", "/opt/reasonr/engine/modules:/modules:ro"{% if p.state %}, "{{ p.volume }}:/var/lib/reasonr"{% endif %}]
+{% if p.state %}
+    # An instance of the role with state: its directory outlives it, its
+    # health on the host for the one-at-a-time update (compiler plan 0046).
+    hostname: {{ p.name }}
+    ports: ["{{ p.port }}:{{ p.port }}"]
+{% elif p.api %}
     ports: ["{{ p.port }}:{{ p.port }}"]
 {% else %}
     deploy: {replicas: {{ p.replicas }}}
@@ -33,3 +38,10 @@ services:
     ports: ["{{ svc.port }}:{{ svc.port }}"]
 {% endif %}
 {% endfor %}
+{% set states = engine_processes | selectattr('state') | list %}
+{% if states %}
+volumes:
+{% for p in states %}
+  {{ p.volume }}: {}
+{% endfor %}
+{% endif %}

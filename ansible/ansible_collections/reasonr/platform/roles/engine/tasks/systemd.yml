@@ -83,6 +83,20 @@
   become: true
   notify: Restart the engine
 
+- name: The role with state's instances running before (one first started waits for none)
+  ansible.builtin.shell: |
+    {% for p in engine_processes | selectattr('state') %}
+    systemctl is-active -q reasonr-{{ p.name }} && echo {{ p.name }}
+    {% endfor %}
+    true
+  register: engine_active
+  changed_when: false
+  become: true
+
+- name: Those
+  ansible.builtin.set_fact:
+    engine_running: "{{ engine_active.stdout_lines }}"
+
 - name: The units, a process each
   ansible.builtin.copy:
     dest: "/etc/systemd/system/reasonr-{{ item.name }}.service"
@@ -98,13 +112,21 @@
       RootDirectory=/opt/reasonr/engine/root
       BindReadOnlyPaths=/opt/reasonr/engine/engine.yaml:/etc/reasonr/engine.yaml /opt/reasonr/engine/model:/model /opt/reasonr/engine/modules:/modules /etc/hosts /etc/resolv.conf
       EnvironmentFile=/opt/reasonr/engine/env
+      {% for k, v in (item.env | default({}, true)).items() %}
+      Environment="{{ k }}={{ v }}"
+      {% endfor %}
+      {% if item.state %}
+      # An instance of the role with state: its directory outlives it
+      # (compiler plan 0046).
+      StateDirectory=reasonr-{{ item.name }}
+      {% endif %}
       ExecStart={{ reasonr_artifact.entrypoint }} serve --model /model --config /etc/reasonr/engine.yaml{{ '' if item.roles == 'all' else ' --roles ' ~ item.roles }}{{ ' --listen ' ~ item.listen if item.listen else '' }}
       Restart=on-failure
 
       [Install]
       WantedBy=multi-user.target
     mode: "0644"
-  loop: "{{ reasonr_engine.processes }}"
+  loop: "{{ engine_processes }}"
   become: true
   notify: Restart the engine
 
@@ -135,7 +157,7 @@
     enabled: true
     state: started
     daemon_reload: true
-  loop: "{{ reasonr_engine.processes }}"
+  loop: "{{ engine_processes }}"
   become: true
 
 - name: Flush the restarts
@@ -143,9 +165,10 @@
 
 - name: Ready (/readyz names what is missing)
   ansible.builtin.uri:
-    url: "http://{{ reasonr_address }}:{{ (reasonr_engine.processes | selectattr('api') | first).port }}/readyz"
+    url: "http://{{ reasonr_address }}:{{ (engine_processes | selectattr('api') | first).port }}/readyz"
     return_content: true
   register: ready
   until: ready.status == 200
   retries: 90
   delay: 2
+  when: engine_processes | selectattr('api') | list | length > 0

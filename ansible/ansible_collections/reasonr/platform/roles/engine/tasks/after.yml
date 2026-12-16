@@ -1,0 +1,19 @@
+---
+# A kind's own steps after the rollout (engine.after), once, in order:
+# every host has the release by now.
+- name: "reasonrd {{ command | join(' ') }}"
+  ansible.builtin.command: >-
+    {% if reasonr_engine.mode == 'compose' %}
+    docker compose -f /opt/reasonr/engine/compose.yaml run --rm --no-deps {{ (engine_processes | selectattr('api') | first).name }}
+    {{ command | map('quote') | join(' ') }} --model /model --config /etc/reasonr/engine.yaml
+    {% else %}
+    systemd-run --wait --pipe --collect -p DynamicUser=true -p RootDirectory=/opt/reasonr/engine/root
+    -p "BindReadOnlyPaths=/opt/reasonr/engine/engine.yaml:/etc/reasonr/engine.yaml /opt/reasonr/engine/model:/model /opt/reasonr/engine/modules:/modules /etc/hosts /etc/resolv.conf"
+    -p EnvironmentFile=/opt/reasonr/engine/env
+    {{ reasonr_artifact.entrypoint }} {{ command | map('quote') | join(' ') }} --model /model --config /etc/reasonr/engine.yaml
+    {% endif %}
+  loop: "{{ reasonr_engine.after | default([], true) }}"
+  loop_control: {loop_var: command}
+  register: after_out
+  changed_when: true
+  become: true

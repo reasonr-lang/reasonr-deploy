@@ -265,9 +265,38 @@ func Environment(e *env.Environment, manifest string) []Problem {
 			errf("engine.roles.%s: at least one process", role)
 		}
 		for _, r := range strings.Split(role, ",") {
-			if r != "" && !contains([]string{"api", "timers", "dispatch"}, strings.TrimSpace(r)) {
-				errf("engine.roles: %q is not a role: api, timers, dispatch", r)
+			if _, state := e.Engine.State[role]; r != "" && !state && !contains([]string{"api", "timers", "dispatch"}, strings.TrimSpace(r)) {
+				errf("engine.roles: %q is not a role: api, timers, dispatch, or one of engine.state", r)
 			}
+		}
+	}
+	if len(e.Engine.State) > 1 {
+		errf("engine.state: one role with state")
+	}
+	for role, st := range e.Engine.State {
+		n, ok := e.Engine.Roles[role]
+		switch {
+		case !ok:
+			errf("engine.state.%s: not in engine.roles", role)
+		case strings.Contains(role, ","):
+			errf("engine.state.%s: a role with state runs alone in its process", role)
+		case len(st.Ports) == 0:
+			errf("engine.state.%s: no ports — the ports its instances reach each other at", role)
+		case e.Deploy == env.Systemd && len(st.Hosts) != n:
+			errf("engine.state.%s.hosts: an instance on each of its %d hosts (engine.roles.%s)", role, n, role)
+		case e.Deploy != env.Systemd && len(st.Hosts) > 0:
+			errf("engine.state.%s.hosts: only on Linux services; engine.roles counts its instances", role)
+		}
+		if e.Deploy == env.Systemd {
+			hosts(e, "engine.state."+role, st.Hosts, errf)
+		}
+		if n%2 == 0 {
+			errf("engine.state.%s: %d instances — an odd number keeps a majority when one stops", role, n)
+		}
+	}
+	for i, cmd := range e.Engine.After {
+		if len(cmd) == 0 {
+			errf("engine.after[%d]: an empty command", i)
 		}
 	}
 	if e.Deploy != env.Kubernetes && e.Inventory != nil {
