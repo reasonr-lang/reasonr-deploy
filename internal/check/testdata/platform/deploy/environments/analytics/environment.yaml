@@ -1,0 +1,15 @@
+# The analytics store beside the main one (compiler plan 0047, A10).
+deploy: compose
+artifact: {image: "ghcr.io/acme/acme-app:1.0.0", model: ../model/src}
+engine:
+  hosts: [app1]
+  env:
+    REASONR_DSN: "postgres://acme:${secrets.pg-password}@${connections.postgres}/acme"
+    REASONR_CLICKHOUSE_ADDR: "${connections.clickhouse}"
+    REASONR_CLICKHOUSE_PASSWORD: "${secrets.clickhouse-password}"
+    VAULT_TOKEN: "${secrets.vault-token}"
+dependencies:
+  postgres: {placement: compose, version: "19", hosts: [app1]}
+  clickhouse: {placement: compose, version: "26.11", hosts: [app1]}
+  vault: {placement: compose, version: "2.2", hosts: [app1]}
+  keycloak: {placement: compose, version: "26.5", hosts: [app1]}

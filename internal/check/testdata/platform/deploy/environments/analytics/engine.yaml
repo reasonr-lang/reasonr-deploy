@@ -1,0 +1,11 @@
+engine: stateless
+stores:
+  main: {type: postgres, dsn_env: REASONR_DSN}
+  analytics: {type: clickhouse, addr_env: REASONR_CLICKHOUSE_ADDR, user: reasonr, password_env: REASONR_CLICKHOUSE_PASSWORD}
+state: main
+analytics: analytics
+crypto:
+  kms: {type: vault, address: "https://vault:8200", key: acme, token_env: VAULT_TOKEN}
+auth:
+  - type: oidc
+    issuer: https://sso.acme.example.com/realms/{tenant}

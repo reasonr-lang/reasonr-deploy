@@ -6,3 +6,4 @@ plugins:
   - github.com/tycheg/reasonr-stateless/src v0.7.5
   - github.com/tycheg/reasonr-postgres/src v0.7.5
   - github.com/tycheg/reasonr-vault/src v0.7.5
+  - github.com/tycheg/reasonr-clickhouse/src v0.7.5

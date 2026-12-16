@@ -36,11 +36,13 @@ var refRe = regexp.MustCompile(`\$\{(connections|secrets)\.([A-Za-z0-9_-]+)\}`)
 var Ports = map[string]int{
 	"postgres": 5432,
 	"mongodb":  27017,
-	"kafka":    9092,
-	"vault":    8200,
-	"keycloak": 8180,
-	"s3":       9000,
-	"engine":   8080,
+	// ClickHouse's native protocol: not its 9000, the S3's on a shared host.
+	"clickhouse": 9010,
+	"kafka":      9092,
+	"vault":      8200,
+	"keycloak":   8180,
+	"s3":         9000,
+	"engine":     8080,
 }
 
 // Secret is a reference in secrets.yaml: the value comes from the
@@ -657,7 +659,7 @@ func Ansible(e *env.Environment, out string) ([]string, error) {
 	// The playbook: Docker where a part runs in Compose, the dependencies,
 	// then Keycloak's realm and the engine, one host at a time.
 	// The S3 first: PostgreSQL archives its WAL there from its start.
-	order := []string{"s3", "postgres", "mongodb", "kafka", "vault", "keycloak"}
+	order := []string{"s3", "postgres", "mongodb", "clickhouse", "kafka", "vault", "keycloak"}
 	var plays []map[string]any
 	if e.Deploy == env.Systemd || hostedOnly {
 		plays = append(plays, map[string]any{

@@ -1,0 +1,103 @@
+---
+# ClickHouse as a Linux service: the vendor's packages of the version, the
+# native port 9010 (the S3's is 9000 on a shared host), the engine's user.
+- name: The vendor's key
+  ansible.builtin.get_url:
+    url: https://packages.clickhouse.com/rpm/lts/repodata/repomd.xml.key
+    dest: /usr/share/keyrings/clickhouse.asc
+    mode: "0644"
+  become: true
+  when: ansible_os_family == 'Debian'
+
+- name: The vendor's repository
+  ansible.builtin.apt_repository:
+    repo: "deb [signed-by=/usr/share/keyrings/clickhouse.asc] https://packages.clickhouse.com/deb stable main"
+    filename: clickhouse
+    state: present
+  become: true
+  when: ansible_os_family == 'Debian'
+
+- name: The vendor's repository (RPM)
+  ansible.builtin.yum_repository:
+    name: clickhouse
+    description: ClickHouse
+    baseurl: https://packages.clickhouse.com/rpm/stable/
+    gpgkey: https://packages.clickhouse.com/rpm/stable/repodata/repomd.xml.key
+    gpgcheck: true
+  become: true
+  when: ansible_os_family == 'RedHat'
+
+- name: The server and the client of the version
+  ansible.builtin.package:
+    name:
+      - "clickhouse-server={{ reasonr_clickhouse.version }}*"
+      - "clickhouse-client={{ reasonr_clickhouse.version }}*"
+    state: present
+  become: true
+  environment:
+    DEBIAN_FRONTEND: noninteractive
+  notify: restart clickhouse
+  when: ansible_os_family == 'Debian'
+
+- name: The server and the client of the version (RPM)
+  ansible.builtin.package:
+    name:
+      - "clickhouse-server-{{ reasonr_clickhouse.version }}*"
+      - "clickhouse-client-{{ reasonr_clickhouse.version }}*"
+    state: present
+  become: true
+  when: ansible_os_family == 'RedHat'
+
+- name: Its addresses and ports
+  ansible.builtin.copy:
+    dest: /etc/clickhouse-server/config.d/reasonr.xml
+    content: |
+      <clickhouse>
+        <listen_host>0.0.0.0</listen_host>
+        <tcp_port>9010</tcp_port>
+      </clickhouse>
+    owner: clickhouse
+    group: clickhouse
+    mode: "0640"
+  become: true
+  notify: restart clickhouse
+
+- name: The engine's user, who makes the tenants' BI users
+  ansible.builtin.copy:
+    dest: /etc/clickhouse-server/users.d/reasonr.xml
+    content: |
+      <clickhouse>
+        <users>
+          <reasonr>
+            <password_sha256_hex>{{ reasonr_secrets['clickhouse-password'] | hash('sha256') }}</password_sha256_hex>
+            <networks><ip>::/0</ip></networks>
+            <profile>default</profile>
+            <quota>default</quota>
+            <access_management>1</access_management>
+          </reasonr>
+        </users>
+      </clickhouse>
+    owner: clickhouse
+    group: clickhouse
+    mode: "0640"
+  become: true
+  notify: restart clickhouse
+
+- name: The service, at boot
+  ansible.builtin.systemd_service:
+    name: clickhouse-server
+    enabled: true
+    state: started
+  become: true
+
+- name: Restarted if its configuration changed
+  ansible.builtin.meta: flush_handlers
+
+- name: The server answers
+  ansible.builtin.command: clickhouse-client --port 9010 --user reasonr --password "{{ reasonr_secrets['clickhouse-password'] }}" --query "SELECT 1"
+  register: ch_ready
+  until: ch_ready.rc == 0
+  retries: 60
+  delay: 2
+  changed_when: false
+  no_log: true

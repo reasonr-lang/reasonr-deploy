@@ -441,3 +441,26 @@ func TestStateRole(t *testing.T) {
 		}
 	}
 }
+
+// TestKubernetesClickHouse: the analytics store as a StatefulSet and its
+// Service at the port the engine reaches (compiler plan 0047, A10).
+func TestKubernetesClickHouse(t *testing.T) {
+	e, err := env.Load("../check/testdata/platform", "analytics-k8s")
+	if err != nil {
+		t.Fatal(err)
+	}
+	out := t.TempDir()
+	if _, err := Kubernetes(e, out, GitOps{Repo: "https://git.example.com/acme/gitops", Path: "analytics"}); err != nil {
+		t.Fatal(err)
+	}
+	data, err := os.ReadFile(filepath.Join(out, "env/20-clickhouse.yaml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{"kind: StatefulSet", "clickhouse/clickhouse-server:26.11", "key: clickhouse-password",
+		"CLICKHOUSE_DEFAULT_ACCESS_MANAGEMENT", "kind: Service", "port: 9010", "targetPort: 9000", "mountPath: /var/lib/clickhouse"} {
+		if !strings.Contains(string(data), want) {
+			t.Errorf("no %q in the ClickHouse:\n%s", want, data)
+		}
+	}
+}

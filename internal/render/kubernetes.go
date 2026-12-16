@@ -362,6 +362,35 @@ func Kubernetes(e *env.Environment, out string, g GitOps) ([]string, error) {
 			return nil, err
 		}
 	}
+	if d := e.Dependencies["clickhouse"]; d != nil && d.Placement == env.Kubernetes {
+		// The analytics store (compiler plan 0047, A10): one node, the
+		// engine's user reasonr, who makes the tenants' BI users. Its rows
+		// are rebuilt from the event store (reasonrd analytics rebuild), so
+		// it has no backups of its own.
+		envs := []any{
+			map[string]any{"name": "CLICKHOUSE_USER", "value": "reasonr"},
+			map[string]any{"name": "CLICKHOUSE_PASSWORD", "valueFrom": secretRef("clickhouse-password")},
+			map[string]any{"name": "CLICKHOUSE_DEFAULT_ACCESS_MANAGEMENT", "value": "1"},
+		}
+		probe := map[string]any{"exec": map[string]any{"command": []any{"sh", "-c", `clickhouse-client --user reasonr --password "$CLICKHOUSE_PASSWORD" --query 'SELECT 1'`}},
+			"periodSeconds": 2}
+		c := map[string]any{"name": "clickhouse", "image": "clickhouse/clickhouse-server:" + d.Version, "env": envs,
+			"ports":          []any{map[string]any{"name": "native", "containerPort": 9000}},
+			"readinessProbe": probe,
+			"volumeMounts":   []any{map[string]any{"name": "data", "mountPath": "/var/lib/clickhouse"}}}
+		spec := map[string]any{"serviceName": "clickhouse", "replicas": 1, "selector": map[string]any{"matchLabels": map[string]any{"app": "clickhouse"}},
+			"template": map[string]any{"metadata": map[string]any{"labels": map[string]any{"app": "clickhouse"}},
+				"spec": map[string]any{"containers": []any{c}}},
+			"volumeClaimTemplates": []any{map[string]any{"metadata": map[string]any{"name": "data"},
+				"spec": map[string]any{"accessModes": []any{"ReadWriteOnce"}, "resources": map[string]any{"requests": map[string]any{"storage": "10Gi"}}}}}}
+		svc := map[string]any{"apiVersion": "v1", "kind": "Service", "metadata": meta("clickhouse", -2),
+			"spec": map[string]any{"selector": map[string]any{"app": "clickhouse"},
+				"ports": []any{map[string]any{"name": "clickhouse", "port": Ports["clickhouse"], "targetPort": 9000}}}}
+		sts := map[string]any{"apiVersion": "apps/v1", "kind": "StatefulSet", "metadata": meta("clickhouse", -2), "spec": spec}
+		if err := write("env/20-clickhouse.yaml", sts, svc); err != nil {
+			return nil, err
+		}
+	}
 	if d := e.Dependencies["keycloak"]; d != nil && d.Placement == env.Kubernetes && g.Preview != "" {
 		// The environment's Keycloak, by its name in this namespace.
 		svc := map[string]any{"apiVersion": "v1", "kind": "Service", "metadata": meta("keycloak", 0),

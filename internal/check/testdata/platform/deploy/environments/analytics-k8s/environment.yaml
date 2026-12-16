@@ -1,0 +1,15 @@
+# The analytics store on Kubernetes (compiler plan 0047, A10).
+deploy: kubernetes
+artifact: {image: "ghcr.io/acme/acme-app:1.0.0"}
+engine:
+  config: ../analytics/engine.yaml
+  env:
+    REASONR_DSN: "postgres://acme:${secrets.postgres-password}@${connections.postgres}/acme"
+    REASONR_CLICKHOUSE_ADDR: "${connections.clickhouse}"
+    REASONR_CLICKHOUSE_PASSWORD: "${secrets.clickhouse-password}"
+    VAULT_TOKEN: "${secrets.vault-token}"
+dependencies:
+  postgres: {placement: kubernetes, version: "19"}
+  clickhouse: {placement: kubernetes, version: "26.11"}
+  vault: {placement: kubernetes, version: "2.2"}
+  keycloak: {placement: kubernetes, version: "26.5"}

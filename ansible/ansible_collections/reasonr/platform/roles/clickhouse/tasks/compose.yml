@@ -1,0 +1,22 @@
+---
+- name: The clickhouse's directory
+  ansible.builtin.file:
+    path: /opt/reasonr/clickhouse
+    state: directory
+    mode: "0750"
+  become: true
+
+- name: The clickhouse's Compose project
+  ansible.builtin.template:
+    src: compose.yaml.j2
+    dest: /opt/reasonr/clickhouse/compose.yaml
+    mode: "0640"
+  become: true
+
+- name: The clickhouse up, healthy
+  community.docker.docker_compose_v2:
+    project_src: /opt/reasonr/clickhouse
+    state: present
+    wait: true
+    wait_timeout: 300
+  become: true

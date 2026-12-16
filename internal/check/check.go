@@ -37,12 +37,13 @@ func (p Problem) String() string {
 // Supported are the versions of each dependency the framework's release is
 // tested with (plan 0042 §6, the support matrix), by their major version.
 var Supported = map[string][]string{
-	"postgres": {"17", "18", "19"},
-	"mongodb":  {"8.0", "9.0"},
-	"kafka":    {"4"},
-	"vault":    {"1", "2"},
-	"keycloak": {"26"},
-	"s3":       {"1"},
+	"postgres":   {"17", "18", "19"},
+	"mongodb":    {"8.0", "9.0"},
+	"clickhouse": {"25", "26"},
+	"kafka":      {"4"},
+	"vault":      {"1", "2"},
+	"keycloak":   {"26"},
+	"s3":         {"1"},
 }
 
 // Servers are the implementations a dependency may name.

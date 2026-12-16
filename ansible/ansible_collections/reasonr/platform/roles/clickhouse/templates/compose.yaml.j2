@@ -1,0 +1,22 @@
+# {{ ansible_managed }}
+name: reasonr-clickhouse
+services:
+  clickhouse:
+    image: clickhouse/clickhouse-server:{{ reasonr_clickhouse.version }}
+    restart: unless-stopped
+    extra_hosts: {{ reasonr_extra_hosts | default([]) | to_json }}
+    environment:
+      CLICKHOUSE_USER: reasonr
+      CLICKHOUSE_PASSWORD: "{{ reasonr_secrets['clickhouse-password'] }}"
+      # The engine makes each tenant's read-only BI user (compiler plan 0047, D11).
+      CLICKHOUSE_DEFAULT_ACCESS_MANAGEMENT: "1"
+    ports: ["9010:9000"]
+    ulimits:
+      nofile: {soft: 262144, hard: 262144}
+    volumes: ["data:/var/lib/clickhouse"]
+    healthcheck:
+      test: ["CMD-SHELL", "clickhouse-client --user reasonr --password \"$$CLICKHOUSE_PASSWORD\" --query 'SELECT 1'"]
+      interval: 2s
+      retries: 60
+volumes:
+  data: {}

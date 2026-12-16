@@ -43,8 +43,9 @@ func (s Set) Names() []string {
 
 // storeTypes maps a store's type to the dependency serving it.
 var storeTypes = map[string]string{
-	"postgres": "postgres",
-	"mongodb":  "mongodb",
+	"postgres":   "postgres",
+	"mongodb":    "mongodb",
+	"clickhouse": "clickhouse", // the analytics store (compiler plan 0047)
 }
 
 // Config reads the needs of an engine's configuration.
@@ -106,10 +107,11 @@ func Config(file string) (Set, error) {
 
 // pluginDeps maps an adapter module to the dependency it talks to.
 var pluginDeps = map[string]string{
-	"reasonr-postgres": "postgres",
-	"reasonr-mongodb":  "mongodb",
-	"reasonr-kafka":    "kafka",
-	"reasonr-vault":    "vault",
+	"reasonr-postgres":   "postgres",
+	"reasonr-mongodb":    "mongodb",
+	"reasonr-kafka":      "kafka",
+	"reasonr-vault":      "vault",
+	"reasonr-clickhouse": "clickhouse",
 }
 
 // Manifest reads the adapters a platform's manifest links: a dependency
