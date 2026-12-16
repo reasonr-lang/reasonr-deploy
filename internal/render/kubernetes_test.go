@@ -41,14 +41,22 @@ func TestKubernetes(t *testing.T) {
 	}
 	has("the root", read("argocd/root.yaml"), "repoURL: https://git.example.com/acme/gitops", "path: staging/apps", "targetRevision: HEAD")
 	has("CloudNativePG", read("apps/00-staging-k8s-cnpg.yaml"), "chart: cloudnative-pg", "sync-wave: \"-2\"")
-	has("the Keycloak operator", read("apps/01-staging-k8s-keycloak-operator.yaml"), "keycloak-k8s-resources")
-	has("Vault", read("apps/02-staging-k8s-vault.yaml"), "chart: vault", `storage "raft"`, "dataStorage")
+	has("cert-manager", read("apps/01-staging-k8s-cert-manager.yaml"), "chart: cert-manager", "sync-wave: \"-3\"", "enabled: true")
+	has("the Barman Cloud plugin", read("apps/02-staging-k8s-barman-cloud.yaml"), "chart: plugin-barman-cloud", "namespace: cnpg-system", "retry:")
+	has("the Keycloak operator", read("apps/03-staging-k8s-keycloak-operator.yaml"), "keycloak-k8s-resources")
+	has("Vault", read("apps/04-staging-k8s-vault.yaml"), "chart: vault", `storage "raft"`, "dataStorage")
 	has("Vault's keeper", read("env/05-vault.yaml"), "kind: Deployment", "name: vault-keeper", "key: vault-token", "value: acme", "- secrets")
 	has("Keycloak", read("env/30-keycloak.yaml"), "kind: Keycloak", "startOptimized: false")
-	has("the environment's app", read("apps/03-staging-k8s-environment.yaml"), "path: staging/env", "namespace: reasonr-staging-k8s")
+	has("the environment's app", read("apps/05-staging-k8s-environment.yaml"), "path: staging/env", "namespace: reasonr-staging-k8s")
 	has("PostgreSQL", read("env/10-postgres.yaml"), "kind: Cluster", "postgresql:19-system-trixie", "name: postgres-reasonr", "cnpg.io/instanceRole: primary",
-		"destinationPath: s3://backups/postgres", "retentionPolicy: 30d", "initdb:")
-	has("the backups", read("env/50-backups.yaml"), "name: backups-bucket", "--object-lock-enabled-for-bucket", "kind: ScheduledBackup",
+		"kind: ObjectStore", "destinationPath: s3://backups/postgres", "retentionPolicy: 30d", "initdb:",
+		"name: barman-cloud.cloudnative-pg.io", "barmanObjectName: backups", "serverName: pg19")
+	// The plugin attached, its sidecar rolled out, while the operator
+	// archives: the next release gives the plugin the archive.
+	if pg := read("env/10-postgres.yaml"); !strings.Contains(pg, "barmanObjectStore:") || strings.Contains(pg, "isWALArchiver") {
+		t.Errorf("the plugin archives before its sidecar is on every instance:\n%s", pg)
+	}
+	has("the backups", read("env/50-backups.yaml"), "name: backups-bucket", "--object-lock-enabled-for-bucket", "kind: ScheduledBackup", "method: barmanObjectStore",
 		"name: vault-snapshot", "name: logical-export", "- export", "- --tenant", "- default", "logical/$t/$d.ndjson")
 	has("RustFS", read("env/20-s3.yaml"), "rustfs/rustfs:1.0.7", "key: s3-secret-key")
 	// The S3's name resolves before the backups' bucket is made (wave -1).
@@ -128,12 +136,35 @@ func TestKubernetesPreview(t *testing.T) {
 	// none, and reaches the environment's Keycloak by its name.
 	apps, _ := filepath.Glob(filepath.Join(out, "apps", "*"))
 	for _, a := range apps {
-		if strings.Contains(a, "operator") || strings.Contains(a, "cnpg") {
+		if strings.Contains(a, "operator") || strings.Contains(a, "cnpg") || strings.Contains(a, "cert-manager") || strings.Contains(a, "barman") {
 			t.Errorf("a preview installs an operator: %s", a)
 		}
 	}
 	if kc, err := os.ReadFile(filepath.Join(out, "env/30-keycloak.yaml")); err != nil || !strings.Contains(string(kc), "externalName: keycloak.reasonr-staging-k8s.svc.cluster.local") {
 		t.Errorf("the preview's Keycloak: %v\n%s", err, kc)
+	}
+}
+
+// TestPluginArchives: the release after the plugin's sidecar gives it the
+// WAL archive and the backups; the operator's own are gone (1.32).
+func TestPluginArchives(t *testing.T) {
+	defer func(v bool) { pluginArchives = v }(pluginArchives)
+	pluginArchives = true
+	e, err := env.Load("../check/testdata/platform", "staging-k8s")
+	if err != nil {
+		t.Fatal(err)
+	}
+	out := t.TempDir()
+	if _, err := Kubernetes(e, out, GitOps{Repo: "https://git.example.com/acme/gitops", Path: "staging"}); err != nil {
+		t.Fatal(err)
+	}
+	pg, _ := os.ReadFile(filepath.Join(out, "env/10-postgres.yaml"))
+	backups, _ := os.ReadFile(filepath.Join(out, "env/50-backups.yaml"))
+	if !strings.Contains(string(pg), "isWALArchiver: true") || strings.Contains(string(pg), "barmanObjectStore") || !strings.Contains(string(pg), "19-system-trixie") {
+		t.Errorf("the plugin does not archive:\n%s", pg)
+	}
+	if !strings.Contains(string(backups), "method: plugin") {
+		t.Errorf("the scheduled backup is not the plugin's:\n%s", backups)
 	}
 }
 
@@ -153,16 +184,17 @@ func TestKubernetesRestore(t *testing.T) {
 		t.Fatal(err)
 	}
 	pg, _ := os.ReadFile(filepath.Join(out, "env/10-postgres.yaml"))
-	for _, want := range []string{"recovery:", "source: origin", "targetTime: \"2026-12-14T10:00:00Z\"", "http://s3.reasonr-staging-k8s.svc.cluster.local:9000", "serverName: pg19"} {
+	for _, want := range []string{"recovery:", "source: origin", "targetTime: \"2026-12-14T10:00:00Z\"", "http://s3.reasonr-staging-k8s.svc.cluster.local:9000", "serverName: pg19",
+		"kind: ObjectStore", "barmanObjectName: origin"} {
 		if !strings.Contains(string(pg), want) {
 			t.Errorf("no %q in the restored PostgreSQL:\n%s", want, pg)
 		}
 	}
-	if strings.Contains(string(pg), "initdb") || strings.Contains(string(pg), "retentionPolicy") {
+	if strings.Contains(string(pg), "initdb") || strings.Contains(string(pg), "retentionPolicy") || strings.Contains(string(pg), "isWALArchiver") {
 		t.Errorf("the restored PostgreSQL initialises or backs up:\n%s", pg)
 	}
 	keeper, _ := os.ReadFile(filepath.Join(out, "env/05-vault.yaml"))
-	if !strings.Contains(string(keeper), "name: RESTORE") || !strings.Contains(string(keeper), "s3.reasonr-staging-k8s.svc") {
+	if !strings.Contains(string(keeper), "name: RESTORE") || !strings.Contains(string(keeper), "s3.reasonr-staging-k8s.svc") || !strings.Contains(string(keeper), "vault-restored") {
 		t.Errorf("the keeper does not restore Vault:\n%s", keeper)
 	}
 	if _, err := os.Stat(filepath.Join(out, "env/50-backups.yaml")); err == nil {
@@ -327,7 +359,7 @@ func TestKubernetesMajorUpdate(t *testing.T) {
 		t.Fatal(err)
 	}
 	pg, _ := os.ReadFile(filepath.Join(out, "env/10-postgres.yaml"))
-	for _, w := range []string{"name: postgres-19", "postgresql:19-system-trixie", "postgresql:18-system-trixie", "schemaOnly: true",
+	for _, w := range []string{"name: postgres-19", "postgresql:19-system-trixie", "postgresql:18-system-trixie", "schemaOnly: true", "serverName: pg18",
 		"host: postgres-rw", "kind: Publication", "kind: Subscription", "name: reasonr_upgrade_keycloak", "publicationDBName: keycloak",
 		"cnpg.io/cluster: postgres\n", "kind: Deployment"} {
 		if !strings.Contains(string(pg), w) {

@@ -67,7 +67,7 @@ reasonr-deploy secrets --kubernetes staging-k8s | kubectl apply -f -
 kubectl apply -f <gitops>/staging-k8s/argocd/root.yaml
 ```
 
-`argocd/root.yaml` is the Application Argo CD starts from: it syncs `apps/`, an Application per operator — CloudNativePG, the Keycloak operator, Vault's chart — before the environment's, `env/`: a PostgreSQL cluster (with the audit's and Keycloak's databases), RustFS, Keycloak with the realms made from the model, the engine's configuration, its migration as a hook before the rollout and a Deployment per role, rolled one at a time. Each part keeps the name the engine's configuration reaches it by (`postgres:5432`, `vault:8200`…), as in the other ways. The secrets never enter the repository: the manifests name the Secret `reasonr-secrets`, which `secrets --kubernetes` makes from the references.
+`argocd/root.yaml` is the Application Argo CD starts from: it syncs `apps/`, an Application per operator — CloudNativePG with its Barman Cloud plugin and cert-manager (the plugin's certificates), the Keycloak operator, Vault's chart — before the environment's, `env/`: a PostgreSQL cluster (with the audit's and Keycloak's databases), RustFS, Keycloak with the realms made from the model, the engine's configuration, its migration as a hook before the rollout and a Deployment per role, rolled one at a time. Each part keeps the name the engine's configuration reaches it by (`postgres:5432`, `vault:8200`…), as in the other ways. The secrets never enter the repository: the manifests name the Secret `reasonr-secrets`, which `secrets --kubernetes` makes from the references.
 
 ## The pipelines
 
@@ -84,7 +84,7 @@ A release of the model thus reaches staging with no step by hand: its tag opens 
 
 ## Backups and restores
 
-Where an environment has its S3, its backups go to the bucket `backups` there, versioned and locked for 30 days (a stolen credential cannot delete one): PostgreSQL's WAL as it fills and a daily base backup by Barman Cloud (CloudNativePG's in Kubernetes, a container with Barman Cloud in Compose: one format), so any point of the last 30 days; Vault's daily raft snapshot; every tenant's daily `reasonrd export`, kept a year. In Kubernetes Vault keeps its data in raft, kept initialised, unsealed and set up by its keeper; its unseal key and root token are in the Secret `vault-keys`, to copy offline.
+Where an environment has its S3, its backups go to the bucket `backups` there, versioned and locked for 30 days (a stolen credential cannot delete one): PostgreSQL's WAL as it fills and a daily base backup by Barman Cloud (CloudNativePG's Barman Cloud plugin in Kubernetes, a container with Barman Cloud in Compose: one format), so any point of the last 30 days; Vault's daily raft snapshot; every tenant's daily `reasonrd export`, kept a year. CloudNativePG 1.32 removes its own Barman Cloud, so its plugin takes over in two releases: 0.7.8 attaches it to the cluster — its sidecar rolled out with a switchover while the operator still archives — and 0.7.9 gives it the WAL archive and the backups; given at once, the operator recreates the primary in place, without its sidecar, and writes stop for seconds. In Kubernetes Vault keeps its data in raft, kept initialised, unsealed and set up by its keeper; its unseal key and root token are in the Secret `vault-keys`, to copy offline.
 
 ```sh
 reasonr-deploy restore [--to 2026-12-14T10:00:00Z] [--into restore] staging   # beside it: <env>-<into>

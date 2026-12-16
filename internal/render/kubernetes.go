@@ -55,9 +55,11 @@ type Restore struct {
 // The operators' versions (plan 0042 §6): the charts and manifests Argo
 // CD installs before the environment.
 const (
-	cnpgChart     = "0.30.0" // CloudNativePG 1.31
-	vaultChart    = "0.35.0" // Vault 2.2
-	keycloakOpRev = "26.5.7" // the Keycloak operator's manifests
+	cnpgChart     = "0.30.0"  // CloudNativePG 1.31
+	barmanChart   = "0.9.0"   // its Barman Cloud plugin 0.16
+	certChart     = "v1.21.3" // cert-manager, the plugin's certificates
+	vaultChart    = "0.35.0"  // Vault 2.2
+	keycloakOpRev = "26.5.7"  // the Keycloak operator's manifests
 )
 
 // Kubernetes writes an environment deployed by Kubernetes with GitOps into
@@ -134,6 +136,18 @@ func Kubernetes(e *env.Environment, out string, g GitOps) ([]string, error) {
 	apps := []any{}
 	if d := e.Dependencies["postgres"]; d != nil && d.Placement == env.Kubernetes && g.Preview == "" {
 		apps = append(apps, app("cnpg", "cnpg-system", -2, map[string]any{"repoURL": "https://cloudnative-pg.github.io/charts", "chart": "cloudnative-pg", "targetRevision": cnpgChart}, "ServerSideApply=true"))
+		if e.Dependencies["s3"] != nil && e.Dependencies["s3"].Placement == env.Kubernetes {
+			// The backups by the Barman Cloud plugin, beside the operator; its
+			// certificates by cert-manager, the plugin's sync repeated until
+			// cert-manager's resources are known.
+			apps = append(apps, app("cert-manager", "cert-manager", -3, map[string]any{"repoURL": "https://charts.jetstack.io", "chart": "cert-manager", "targetRevision": certChart,
+				"helm": map[string]any{"valuesObject": map[string]any{"crds": map[string]any{"enabled": true}}}}, "ServerSideApply=true"))
+			barman := app("barman-cloud", "cnpg-system", -2, map[string]any{"repoURL": "https://cloudnative-pg.github.io/charts", "chart": "plugin-barman-cloud", "targetRevision": barmanChart},
+				"ServerSideApply=true", "SkipDryRunOnMissingResource=true")
+			barman["spec"].(map[string]any)["syncPolicy"].(map[string]any)["retry"] = map[string]any{"limit": 10,
+				"backoff": map[string]any{"duration": "10s", "factor": 2, "maxDuration": "3m"}}
+			apps = append(apps, barman)
+		}
 	}
 	// A preview shares the environment's Keycloak: the operator's roles
 	// are the cluster's.
@@ -212,8 +226,10 @@ func Kubernetes(e *env.Environment, out string, g GitOps) ([]string, error) {
 	if d := e.Dependencies["postgres"]; d != nil && d.Placement == env.Kubernetes {
 		name := cmpOr(d.Cluster, "postgres")
 		spec := cnpgSpec(d.Version, d.Instances)
+		var stores []any
 		if backedUp {
-			spec["backup"] = postgresBackup(d.Version)
+			postgresArchive(spec, d.Version)
+			stores = append(stores, postgresStore(meta, "backups", fmt.Sprintf("http://s3:%d", Ports["s3"]), "30d"))
 		}
 		if r := g.Restore; r != nil {
 			// Recovered from the other environment's base backup and WAL, to
@@ -223,11 +239,8 @@ func Kubernetes(e *env.Environment, out string, g GitOps) ([]string, error) {
 				recovery["recoveryTarget"] = map[string]any{"targetTime": r.To}
 			}
 			spec["bootstrap"] = map[string]any{"recovery": recovery}
-			origin := postgresBackup(d.Version)["barmanObjectStore"].(map[string]any)
-			origin["endpointURL"] = fmt.Sprintf("http://s3.reasonr-%s.svc.cluster.local:%d", r.From, Ports["s3"])
-			delete(origin, "wal")
-			delete(origin, "data")
-			spec["externalClusters"] = []any{map[string]any{"name": "origin", "barmanObjectStore": origin}}
+			stores = append(stores, postgresStore(meta, "origin", fmt.Sprintf("http://s3.reasonr-%s.svc.cluster.local:%d", r.From, Ports["s3"]), ""))
+			spec["externalClusters"] = []any{map[string]any{"name": "origin", "plugin": postgresPlugin("origin", d.Version)}}
 		}
 		serving := name
 		var upgrade []any
@@ -240,7 +253,7 @@ func Kubernetes(e *env.Environment, out string, g GitOps) ([]string, error) {
 			old := cnpgSpec(f.Version, d.Instances)
 			old["enableSuperuserAccess"] = true
 			if backedUp {
-				old["backup"] = postgresBackup(f.Version)
+				postgresArchive(old, f.Version)
 			}
 			spec["enableSuperuserAccess"] = true
 			// Its import runs at wal_level minimal, which slots synchronized
@@ -269,13 +282,13 @@ func Kubernetes(e *env.Environment, out string, g GitOps) ([]string, error) {
 			}
 			upgrade = append(upgrade, pgUpgradeJob(meta, f.Cluster, name)...)
 		}
-		docs := []any{
+		docs := append(stores,
 			map[string]any{"apiVersion": "postgresql.cnpg.io/v1", "kind": "Cluster", "metadata": meta(name, 0), "spec": spec},
 			// The engine's configuration reaches it as postgres:5432, as in
 			// the other ways: the serving cluster's primary (during a major
 			// update the old one's until the upgrade Job turns it).
 			alias("postgres", Ports["postgres"], map[string]any{"cnpg.io/cluster": serving, "cnpg.io/instanceRole": "primary"}),
-		}
+		)
 		if err := write("env/10-postgres.yaml", append(docs, upgrade...)...); err != nil {
 			return nil, err
 		}
@@ -730,11 +743,8 @@ func cnpgSpec(version string, n int) map[string]any {
 		// not the two of the operator's default: the writes' wait
 		// (compiler plan 0046, D4).
 		"primaryLease": map[string]any{"retryPeriodSeconds": 1},
-		// CloudNativePG's image of the major version (from 19 only the
-		// suffixed tags): the system one, on Debian trixie, has Barman
-		// Cloud, which its backups and its recovery run.
-		"imageName": "ghcr.io/cloudnative-pg/postgresql:" + version + "-system-trixie",
-		"storage":   map[string]any{"size": "2Gi"},
+		"imageName":    cnpgImage(version),
+		"storage":      map[string]any{"size": "2Gi"},
 		// A replication slot left behind (a major update's subscription
 		// stopped halfway) keeps the WAL it has not sent: past half the
 		// volume the slot is given up rather than the disk filled and the
@@ -748,6 +758,16 @@ func cnpgSpec(version string, n int) map[string]any {
 			// The audit store and Keycloak's database, beside the engine's.
 			"postInitSQL": []any{"CREATE DATABASE audit OWNER reasonr", "CREATE DATABASE keycloak OWNER reasonr"}}},
 	}
+}
+
+// cnpgImage is CloudNativePG's image of the major version (from 19 only
+// the suffixed tags): the system one, on Debian trixie, has Barman Cloud,
+// which the operator's own archive runs in the instance. It stays a
+// release after the plugin archives: rolled back, that release's
+// operator archives again, and the primary it demotes archives its last
+// WAL in its image. The standard one then.
+func cnpgImage(version string) string {
+	return "ghcr.io/cloudnative-pg/postgresql:" + version + "-system-trixie"
 }
 
 // pgParameters are a CloudNativePG cluster's: a major update's

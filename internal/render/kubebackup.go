@@ -140,15 +140,29 @@ while true; do
     root=$(jq -r .root_token <<<"$init")
     if [ -n "${RESTORE:-}" ]; then
       # The new Vault takes the snapshot, then the keys it was made with.
+      # Just initialised, it restarts its raft: the snapshot is given again
+      # until it is taken; the Secret vault-restored says it was.
       curl -fsS -X PUT "$F/v1/sys/unseal" -d "{\"key\":\"$key\"}" >/dev/null
-      until call "$root" "$F/v1/sys/leader" | jq -e .is_self >/dev/null; do sleep 2; done
-      call "$root" -X POST --data-binary @/tmp/vault.snap "$F/v1/sys/storage/raft/snapshot-force" || exit 1
+      restored=0
+      for _ in $(seq 1 60); do
+        if call "$root" "$F/v1/sys/leader" | jq -e .is_self >/dev/null &&
+          call "$root" -X POST --data-binary @/tmp/vault.snap "$F/v1/sys/storage/raft/snapshot-force"; then
+          restored=1
+          break
+        fi
+        sleep 2
+      done
+      [ $restored = 1 ] && kubectl create secret generic vault-restored --from-literal=snapshot="$snap" >/dev/null || exit 1
       echo "vault: restored from $snap"
     else
       kubectl create secret generic vault-keys --from-literal=unseal="$key" --from-literal=root="$root" || exit 1
       echo "vault: initialised; copy the Secret vault-keys offline"
     fi
     continue
+  fi
+  if [ -n "${RESTORE:-}" ] && ! kubectl get secret vault-restored >/dev/null 2>&1; then
+    echo "vault: initialised but not restored from its snapshot: delete the environment and restore it again"
+    exit 1
   fi
   # Every member unsealed, a pod restarted by an update too; one not
   # joined yet (not initialised) is left to its retry_join.
@@ -265,7 +279,10 @@ echo "the bucket $BUCKET: versioned, locked 30 days"
 // snapshotScript is the daily raft snapshot of Vault.
 const snapshotScript = `set -eu
 f=/tmp/vault-$(date -u +%Y-%m-%dT%H%M%SZ).snap
-curl -fsS -H "X-Vault-Token: $VAULT_SNAPSHOT_TOKEN" http://vault:8200/v1/sys/storage/raft/snapshot -o "$f"
+# A standby redirects to the active node, whose snapshot it is; one
+# that is not a whole archive is not uploaded (the job repeats).
+curl -fsSL -H "X-Vault-Token: $VAULT_SNAPSHOT_TOKEN" http://vault:8200/v1/sys/storage/raft/snapshot -o "$f"
+gzip -t "$f"
 aws --endpoint-url "$S3" s3 cp "$f" "s3://$BUCKET/vault/$(basename "$f")"
 `
 
@@ -295,18 +312,22 @@ func backups(e *env.Environment, meta func(string, int) map[string]any, engine f
 		bucket["metadata"].(map[string]any)["annotations"].(map[string]any)["argocd.argoproj.io/hook-delete-policy"] = "BeforeHookCreation"
 		docs = append(docs, bucket)
 	}
+	// A run missed while the cluster was down starts with it, before Vault
+	// is unsealed and the S3 ready: its retries span about ten minutes.
 	daily := func(name, schedule string, spec map[string]any) map[string]any {
 		return map[string]any{"apiVersion": "batch/v1", "kind": "CronJob", "metadata": meta(name, 5),
 			"spec": map[string]any{"schedule": schedule, "concurrencyPolicy": "Forbid", "successfulJobsHistoryLimit": 3, "failedJobsHistoryLimit": 3,
-				"jobTemplate": map[string]any{"spec": map[string]any{"backoffLimit": 3, "template": map[string]any{"spec": spec}}}}}
+				"jobTemplate": map[string]any{"spec": map[string]any{"backoffLimit": 6, "template": map[string]any{"spec": spec}}}}}
 	}
 	if d := e.Dependencies["postgres"]; d != nil && d.Placement == env.Kubernetes {
 		// Named by its cluster: its cluster is immutable, a major update's new
 		// cluster has a schedule of its own.
 		cluster := cmpOr(d.Cluster, "postgres")
+		scheduled := backupMethod()
+		scheduled["schedule"], scheduled["immediate"], scheduled["backupOwnerReference"] = "0 0 2 * * *", true, "self"
+		scheduled["cluster"] = map[string]any{"name": cluster}
 		docs = append(docs, map[string]any{"apiVersion": "postgresql.cnpg.io/v1", "kind": "ScheduledBackup", "metadata": meta(cluster+"-daily", 5),
-			"spec": map[string]any{"schedule": "0 0 2 * * *", "immediate": true, "backupOwnerReference": "self",
-				"cluster": map[string]any{"name": cluster}}})
+			"spec": scheduled})
 	}
 	if d := e.Dependencies["vault"]; d != nil && d.Placement == env.Kubernetes {
 		docs = append(docs, daily("vault-snapshot", "15 2 * * *", job(snapshotScript,
@@ -329,12 +350,57 @@ func backups(e *env.Environment, meta func(string, int) map[string]any, engine f
 	return docs
 }
 
-// postgresBackup is the CloudNativePG cluster's backup: Barman Cloud to
-// the backups' bucket, compressed, kept 30 days, under pg<major>: a major
-// update starts its own chain, as in the other ways.
-func postgresBackup(major string) map[string]any {
+// barmanPlugin is CloudNativePG's Barman Cloud plugin: its backups, WAL
+// archive and recovery (1.32 removes the operator's own).
+const barmanPlugin = "barman-cloud.cloudnative-pg.io"
+
+// postgresStore is the object store of the CloudNativePG clusters'
+// backups: the bucket of the S3 at endpoint, compressed; retention, how
+// long the backups are kept ("" — the store is only read).
+func postgresStore(meta func(string, int) map[string]any, name, endpoint, retention string) map[string]any {
 	cred := func(key string) map[string]any { return map[string]any{"name": "reasonr-secrets", "key": key} }
-	return map[string]any{
+	spec := map[string]any{"configuration": map[string]any{
+		"destinationPath": "s3://" + backupBucket + "/" + postgresPrefix,
+		"endpointURL":     endpoint,
+		"s3Credentials":   map[string]any{"accessKeyId": cred("s3-access-key"), "secretAccessKey": cred("s3-secret-key")},
+		"wal":             map[string]any{"compression": "gzip"},
+		"data":            map[string]any{"compression": "gzip"},
+	}}
+	if retention != "" {
+		spec["retentionPolicy"] = retention
+	}
+	return map[string]any{"apiVersion": "barmancloud.cnpg.io/v1", "kind": "ObjectStore", "metadata": meta(name, -1), "spec": spec}
+}
+
+// postgresPlugin is a cluster's use of the store: under pg<major>, so a
+// major update starts its own chain, as in the other ways.
+func postgresPlugin(store, major string) map[string]any {
+	return map[string]any{"name": barmanPlugin, "parameters": map[string]any{"barmanObjectName": store, "serverName": "pg" + major}}
+}
+
+// pluginArchives: the Barman Cloud plugin archives the clusters' WAL and
+// takes their backups. Once it archives, a primary without its sidecar
+// cannot be switched over (its demotion archives its last WAL through
+// it): the operator recreates the primary in place, seconds of writes
+// refused (16 s of sign-ins on C1). So one release attaches the plugin —
+// its sidecar rolled out with a switchover, the operator archiving — and
+// the next, before CloudNativePG 1.32 removes its own, gives the plugin
+// the archive (compiler plan 0046); the image follows a release later
+// (cnpgImage).
+var pluginArchives = false
+
+// postgresArchive makes a cluster backed up: its WAL archived and its
+// base backups taken under pg<major>, to the backups' store.
+func postgresArchive(spec map[string]any, major string) {
+	p := postgresPlugin("backups", major)
+	if pluginArchives {
+		p["isWALArchiver"] = true
+		spec["plugins"] = []any{p}
+		return
+	}
+	spec["plugins"] = []any{p}
+	cred := func(key string) map[string]any { return map[string]any{"name": "reasonr-secrets", "key": key} }
+	spec["backup"] = map[string]any{
 		"retentionPolicy": "30d",
 		"barmanObjectStore": map[string]any{
 			"destinationPath": "s3://" + backupBucket + "/" + postgresPrefix,
@@ -345,6 +411,15 @@ func postgresBackup(major string) map[string]any {
 			"data":            map[string]any{"compression": "gzip"},
 		},
 	}
+}
+
+// backupMethod is a scheduled backup's method: the plugin's once it
+// archives.
+func backupMethod() map[string]any {
+	if pluginArchives {
+		return map[string]any{"method": "plugin", "pluginConfiguration": map[string]any{"name": barmanPlugin}}
+	}
+	return map[string]any{"method": "barmanObjectStore"}
 }
 
 // tenantsOf are the tenants the engine's configuration serves (tenants:),
