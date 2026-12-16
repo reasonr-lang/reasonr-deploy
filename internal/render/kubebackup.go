@@ -357,13 +357,16 @@ const barmanPlugin = "barman-cloud.cloudnative-pg.io"
 // postgresStore is the object store of the CloudNativePG clusters'
 // backups: the bucket of the S3 at endpoint, compressed; retention, how
 // long the backups are kept ("" — the store is only read).
+// Its WAL restored eight files at a time: a file not found marks the end
+// of the archive, and the next request fails at once. A replica promoted
+// in a switchover asks the archive less (compiler plan 0046, D4).
 func postgresStore(meta func(string, int) map[string]any, name, endpoint, retention string) map[string]any {
 	cred := func(key string) map[string]any { return map[string]any{"name": "reasonr-secrets", "key": key} }
 	spec := map[string]any{"configuration": map[string]any{
 		"destinationPath": "s3://" + backupBucket + "/" + postgresPrefix,
 		"endpointURL":     endpoint,
 		"s3Credentials":   map[string]any{"accessKeyId": cred("s3-access-key"), "secretAccessKey": cred("s3-secret-key")},
-		"wal":             map[string]any{"compression": "gzip"},
+		"wal":             map[string]any{"compression": "gzip", "maxParallel": 8},
 		"data":            map[string]any{"compression": "gzip"},
 	}}
 	if retention != "" {
@@ -407,7 +410,7 @@ func postgresArchive(spec map[string]any, major string) {
 			"serverName":      "pg" + major,
 			"endpointURL":     fmt.Sprintf("http://s3:%d", Ports["s3"]),
 			"s3Credentials":   map[string]any{"accessKeyId": cred("s3-access-key"), "secretAccessKey": cred("s3-secret-key")},
-			"wal":             map[string]any{"compression": "gzip"},
+			"wal":             map[string]any{"compression": "gzip", "maxParallel": 8},
 			"data":            map[string]any{"compression": "gzip"},
 		},
 	}

@@ -53,6 +53,9 @@ func TestKubernetes(t *testing.T) {
 		"name: barman-cloud.cloudnative-pg.io", "barmanObjectName: backups", "serverName: pg19")
 	// The plugin attached, its sidecar rolled out, while the operator
 	// archives: the next release gives the plugin the archive.
+	if pg := read("env/10-postgres.yaml"); !strings.Contains(pg, "maxParallel: 8") {
+		t.Error("the WAL restored one file at a time")
+	}
 	if pg := read("env/10-postgres.yaml"); !strings.Contains(pg, "barmanObjectStore:") || strings.Contains(pg, "isWALArchiver") {
 		t.Errorf("the plugin archives before its sidecar is on every instance:\n%s", pg)
 	}
@@ -353,7 +356,7 @@ func TestKubernetesMajorUpdate(t *testing.T) {
 		t.Fatal(err)
 	}
 	d := e.Dependencies["postgres"]
-	d.Version, d.Cluster, d.From = "19", "postgres-19", &env.From{Cluster: "postgres", Version: "18"}
+	d.Version, d.Cluster, d.From, d.Instances = "19", "postgres-19", &env.From{Cluster: "postgres", Version: "18"}, 2
 	out := t.TempDir()
 	if _, err := Kubernetes(e, out, GitOps{Repo: "https://git.example.com/acme/gitops", Path: "k8s"}); err != nil {
 		t.Fatal(err)
@@ -369,12 +372,27 @@ func TestKubernetesMajorUpdate(t *testing.T) {
 	if !regexp.MustCompile(`name: OLD\s+value: postgres\s`).Match(pg) {
 		t.Error("the upgrade Job's old cluster")
 	}
+	// The engine reaches every instance of the serving cluster, the old one
+	// until the cutover turns it too; it takes the writable one.
+	if !regexp.MustCompile(`name: postgres-members\s+namespace: \S+\s+spec:\s+clusterIP: None\s+ports:[\s\S]*?selector:\s+cnpg.io/cluster: postgres\s+cnpg.io/podRole: instance`).Match(pg) ||
+		!strings.Contains(string(pg), "kubectl patch svc postgres-members") {
+		t.Errorf("the engine's Service of every instance:\n%s", pg)
+	}
+	if !strings.Contains(string(pg), "cnpg.io/instanceName: postgres-2") || !strings.Contains(string(pg), "reasonr.dev/postgres-instance") {
+		t.Errorf("no Service of each instance:\n%s", pg)
+	}
+	if kc, _ := os.ReadFile(filepath.Join(out, "env/30-keycloak.yaml")); !strings.Contains(string(kc), "jdbc:postgresql://postgres-1:5432,postgres-2:5432,postgres:5432/keycloak?targetServerType=primary") {
+		t.Errorf("Keycloak does not reach each instance:\n%s", kc)
+	}
+	if engine, _ := os.ReadFile(filepath.Join(out, "env/40-engine.yaml")); !strings.Contains(string(engine), "@postgres-members:5432/") {
+		t.Errorf("the engine does not reach every instance:\n%s", engine)
+	}
 	apps, _ := filepath.Glob(filepath.Join(out, "apps/*environment*"))
 	if len(apps) == 0 {
 		t.Fatal("no environment application")
 	}
 	a, _ := os.ReadFile(apps[0])
-	if !strings.Contains(string(a), "/spec/selector") || !strings.Contains(string(a), "RespectIgnoreDifferences=true") {
+	if !strings.Contains(string(a), "/spec/selector") || !strings.Contains(string(a), "name: postgres-members") || !strings.Contains(string(a), "name: postgres-2") || !strings.Contains(string(a), "RespectIgnoreDifferences=true") {
 		t.Errorf("Argo CD turns the selector back:\n%s", a)
 	}
 }

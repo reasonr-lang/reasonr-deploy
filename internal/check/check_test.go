@@ -117,6 +117,11 @@ func TestProblems(t *testing.T) {
 				"environment.yaml": `postgres: {placement: compose, version: "19", hosts: [app1]} => postgres: {placement: systemd, version: "19", hosts: [app1, db2]}`,
 				"inventory.yaml":   "os: debian-13} => os: debian-13}\n  db2: {address: 192.168.5.16, os: rocky-10}"},
 			"error: dependencies.postgres: one cluster on hosts of one distribution, not app1 debian-13, db2 rocky-10"},
+		{"every member of a cluster without the writable one taken",
+			map[string]string{
+				"environment.yaml": `postgres: {placement: compose, version: "19", hosts: [app1]} => postgres: {placement: systemd, version: "19", hosts: [app1, db2]}`,
+				"inventory.yaml":   "os: debian-13} => os: debian-13}\n  db2: {address: 192.168.5.16, os: debian-13}"},
+			"error: engine.env.REASONR_DSN: ${connections.postgres} names every member of PostgreSQL's cluster: add target_session_attrs=read-write to the DSN"},
 		{"a balancer over two hosts without its address",
 			map[string]string{
 				"environment.yaml": "services: => balancer: {placement: compose, version: \"3.2\", hosts: [app1, db2]}\nservices:",

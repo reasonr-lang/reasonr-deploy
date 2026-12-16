@@ -44,7 +44,19 @@ primary() { kubectl get pod -l "cnpg.io/cluster=$1,cnpg.io/instanceRole=primary"
 q() { kubectl exec "$(primary "$1")" -c postgres -- psql -U postgres -d "$2" -v ON_ERROR_STOP=1 -tAc "$3"; }
 list=$(printf "'%s'," $DBS | sed 's/,$//')
 idle() { while true; do sleep 3600; done; }
+# The engine's and Keycloak's connections turned: the primary's Service,
+# every instance's and each instance's (several instances).
+turn() {
+  kubectl patch svc postgres --type merge -p "{\"spec\":{\"selector\":{\"cnpg.io/cluster\":\"$NEW\",\"cnpg.io/instanceRole\":\"primary\"}}}"
+  if kubectl get svc postgres-members >/dev/null 2>&1; then
+    kubectl patch svc postgres-members --type merge -p "{\"spec\":{\"selector\":{\"cnpg.io/cluster\":\"$NEW\",\"cnpg.io/podRole\":\"instance\"}}}"
+  fi
+  for svc in $(kubectl get svc -l reasonr.dev/postgres-instance -o jsonpath='{range .items[*]}{.metadata.name}={.metadata.labels.reasonr\.dev/postgres-instance}{" "}{end}'); do
+    kubectl patch svc "${svc%%=*}" --type merge -p "{\"spec\":{\"selector\":{\"cnpg.io/cluster\":\"$NEW\",\"cnpg.io/instanceName\":\"$NEW-${svc#*=}\"}}}"
+  done
+}
 if [ "$(kubectl get svc postgres -o jsonpath='{.spec.selector.cnpg\.io/cluster}')" = "$NEW" ]; then
+  turn >/dev/null
   echo "postgres: $NEW serves"
   idle
 fi
@@ -86,8 +98,8 @@ for db in $DBS; do
   q "$OLD" "$db" "select format('select setval(%L, %s, true);', format('%I.%I', schemaname, sequencename), last_value) from pg_sequences where last_value is not null" |
     kubectl exec -i "$(primary "$NEW")" -c postgres -- psql -U postgres -d "$db" -v ON_ERROR_STOP=1 -q >/dev/null
 done
-# The engine's connection turned; the sessions still on the old one closed.
-kubectl patch svc postgres --type merge -p "{\"spec\":{\"selector\":{\"cnpg.io/cluster\":\"$NEW\",\"cnpg.io/instanceRole\":\"primary\"}}}"
+# The engine's connections turned; the sessions still on the old one closed.
+turn
 sleep 2
 q "$OLD" postgres "select count(pg_terminate_backend(pid)) from pg_stat_activity where backend_type = 'client backend' and pid <> pg_backend_pid() and datname in ($list)" >/dev/null
 # The subscriptions stopped, their slots on the old one dropped.

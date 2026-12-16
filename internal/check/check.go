@@ -253,6 +253,12 @@ func Environment(e *env.Environment, manifest string) []Problem {
 				if ref[2] != "engine" && e.Dependencies[ref[2]] == nil {
 					errf("engine.env.%s: ${connections.%s}: no such dependency", v, ref[2])
 				}
+				// Every member of the cluster: the client must take the
+				// writable one, or it writes to a replica.
+				if d := e.Dependencies[ref[2]]; ref[2] == "postgres" && d != nil && pgMembers(d) &&
+					!strings.Contains(text, "target_session_attrs=read-write") && !strings.Contains(text, "target_session_attrs=primary") {
+					errf("engine.env.%s: ${connections.postgres} names every member of PostgreSQL's cluster: add target_session_attrs=read-write to the DSN", v)
+				}
 			case "secrets":
 				if !e.HasSecret(ref[2]) {
 					errf("engine.env.%s: ${secrets.%s}: not in secrets.yaml", v, ref[2])
@@ -308,6 +314,19 @@ func Environment(e *env.Environment, manifest string) []Problem {
 	}
 	sort.SliceStable(ps, func(i, j int) bool { return ps[i].Error && !ps[j].Error })
 	return ps
+}
+
+// pgMembers reports whether the engine reaches PostgreSQL by every member
+// of its cluster (Patroni on several hosts, CloudNativePG of several
+// instances), not by one address.
+func pgMembers(d *env.Dependency) bool {
+	switch d.Placement {
+	case env.Systemd:
+		return len(d.Hosts) > 1
+	case env.Kubernetes:
+		return d.Instances > 1
+	}
+	return false
 }
 
 func hosts(e *env.Environment, what string, list []string, errf func(string, ...any)) {

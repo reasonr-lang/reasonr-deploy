@@ -215,6 +215,14 @@ func Connection(e *env.Environment, part string) string {
 		}
 		return strings.Join(members, ",")
 	}
+	// CloudNativePG of several instances: the headless Service of the
+	// serving cluster's instances, every one an address the client tries
+	// for the primary (target_session_attrs=read-write) — at once once it
+	// is promoted, not after the operator moves its label (compiler plan
+	// 0046, D4).
+	if d := e.Dependencies[part]; d != nil && part == "postgres" && d.Placement == env.Kubernetes && d.Instances > 1 {
+		return fmt.Sprintf("postgres-members:%d", Ports[part])
+	}
 	return fmt.Sprintf("%s:%d", part, Ports[part])
 }
 

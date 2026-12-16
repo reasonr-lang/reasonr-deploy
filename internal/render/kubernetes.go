@@ -160,9 +160,13 @@ func Kubernetes(e *env.Environment, out string, g GitOps) ([]string, error) {
 	}
 	envApp := app("environment", ns, 0, map[string]any{"repoURL": g.Repo, "targetRevision": revision, "path": path("env")}, "SkipDryRunOnMissingResource=true", "RespectIgnoreDifferences=true")
 	if d := e.Dependencies["postgres"]; d != nil && d.Placement == env.Kubernetes {
-		// The Service postgres's selector: a major update's Job turns it to
-		// the new cluster (compiler plan 0046), which Argo CD leaves.
-		envApp["spec"].(map[string]any)["ignoreDifferences"] = []any{map[string]any{"group": "", "kind": "Service", "name": "postgres", "jsonPointers": []any{"/spec/selector"}}}
+		// The selectors of postgres's Services: a major update's Job turns
+		// them to the new cluster (compiler plan 0046), which Argo CD leaves.
+		ignored := []any{}
+		for _, name := range append([]string{"postgres", "postgres-members"}, pgInstanceServices(d)...) {
+			ignored = append(ignored, map[string]any{"group": "", "kind": "Service", "name": name, "jsonPointers": []any{"/spec/selector"}})
+		}
+		envApp["spec"].(map[string]any)["ignoreDifferences"] = ignored
 	}
 	apps = append(apps, envApp)
 	for i, a := range apps {
@@ -289,6 +293,24 @@ func Kubernetes(e *env.Environment, out string, g GitOps) ([]string, error) {
 			// update the old one's until the upgrade Job turns it).
 			alias("postgres", Ports["postgres"], map[string]any{"cnpg.io/cluster": serving, "cnpg.io/instanceRole": "primary"}),
 		)
+		if d.Instances > 1 {
+			// The engine's: every instance of the serving cluster, ready or
+			// not; the client takes the writable one (Connection).
+			docs = append(docs, map[string]any{"apiVersion": "v1", "kind": "Service", "metadata": meta("postgres-members", 0),
+				"spec": map[string]any{"clusterIP": "None", "publishNotReadyAddresses": true,
+					"selector": map[string]any{"cnpg.io/cluster": serving, "cnpg.io/podRole": "instance"},
+					"ports":    []any{map[string]any{"name": "postgres", "port": Ports["postgres"]}}}})
+			// Keycloak's: an address per instance, as JDBC takes one address
+			// a name (keycloakDB).
+			for i := 1; i <= d.Instances; i++ {
+				m := meta(fmt.Sprintf("postgres-%d", i), 0)
+				m["labels"] = map[string]any{"reasonr.dev/postgres-instance": strconv.Itoa(i)}
+				docs = append(docs, map[string]any{"apiVersion": "v1", "kind": "Service", "metadata": m,
+					"spec": map[string]any{"publishNotReadyAddresses": true,
+						"selector": map[string]any{"cnpg.io/cluster": serving, "cnpg.io/instanceName": fmt.Sprintf("%s-%d", serving, i)},
+						"ports":    []any{map[string]any{"name": "postgres", "port": Ports["postgres"]}}}})
+			}
+		}
 		if err := write("env/10-postgres.yaml", append(docs, upgrade...)...); err != nil {
 			return nil, err
 		}
@@ -721,10 +743,32 @@ func keycloakDB(e *env.Environment) map[string]any {
 	// stopping primary, held every sign-in for the pool's 5 s.
 	if c := Connection(e, "postgres"); strings.Contains(c, ",") {
 		db["url"] = "jdbc:postgresql://" + c + "/keycloak?targetServerType=primary&hostRecheckSeconds=1&connectTimeout=1"
+	} else if d := e.Dependencies["postgres"]; d != nil && d.Placement == env.Kubernetes && d.Instances > 1 {
+		// Every instance by its Service, then the primary's: it finds the
+		// promoted one at once, not when the operator moves its label (up
+		// to 3.5 s after); a new instance's name is reached by the last.
+		var hosts []string
+		for _, name := range append(pgInstanceServices(d), "postgres") {
+			hosts = append(hosts, fmt.Sprintf("%s:%d", name, Ports["postgres"]))
+		}
+		db["url"] = "jdbc:postgresql://" + strings.Join(hosts, ",") + "/keycloak?targetServerType=primary&hostRecheckSeconds=1&connectTimeout=1"
 	} else {
 		db["url"] = fmt.Sprintf("jdbc:postgresql://postgres:%d/keycloak?connectTimeout=1", Ports["postgres"])
 	}
 	return db
+}
+
+// pgInstanceServices are the Services of a CloudNativePG cluster's
+// instances, one each: postgres-1, postgres-2…
+func pgInstanceServices(d *env.Dependency) []string {
+	var out []string
+	if d.Placement != env.Kubernetes || d.Instances < 2 {
+		return out
+	}
+	for i := 1; i <= d.Instances; i++ {
+		out = append(out, fmt.Sprintf("postgres-%d", i))
+	}
+	return out
 }
 
 // pgDatabases are the databases of the environment's PostgreSQL: the
