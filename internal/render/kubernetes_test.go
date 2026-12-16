@@ -48,7 +48,7 @@ func TestKubernetes(t *testing.T) {
 	has("Vault's keeper", read("env/05-vault.yaml"), "kind: Deployment", "name: vault-keeper", "key: vault-token", "value: acme", "- secrets")
 	has("Keycloak", read("env/30-keycloak.yaml"), "kind: Keycloak", "startOptimized: false")
 	has("the environment's app", read("apps/05-staging-k8s-environment.yaml"), "path: staging/env", "namespace: reasonr-staging-k8s")
-	has("PostgreSQL", read("env/10-postgres.yaml"), "kind: Cluster", "postgresql:19-system-trixie", "name: postgres-reasonr", "cnpg.io/instanceRole: primary",
+	has("PostgreSQL", read("env/10-postgres.yaml"), "kind: Cluster", "postgresql:19-standard-trixie", "name: postgres-reasonr", "cnpg.io/instanceRole: primary",
 		"kind: ObjectStore", "destinationPath: s3://backups/postgres", "retentionPolicy: 30d", "initdb:",
 		"name: barman-cloud.cloudnative-pg.io", "barmanObjectName: backups", "serverName: pg19")
 	// The plugin archives; a cluster the operator archived for itself takes
@@ -337,7 +337,7 @@ func TestKubernetesMajorUpdate(t *testing.T) {
 		t.Fatal(err)
 	}
 	pg, _ := os.ReadFile(filepath.Join(out, "env/10-postgres.yaml"))
-	for _, w := range []string{"name: postgres-19", "postgresql:19-system-trixie", "postgresql:18-system-trixie", "schemaOnly: true", "serverName: pg18",
+	for _, w := range []string{"name: postgres-19", "postgresql:19-standard-trixie", "postgresql:18-standard-trixie", "schemaOnly: true", "serverName: pg18",
 		"host: postgres-rw", "kind: Publication", "kind: Subscription", "name: reasonr_upgrade_keycloak", "publicationDBName: keycloak",
 		"cnpg.io/cluster: postgres\n", "kind: Deployment"} {
 		if !strings.Contains(string(pg), w) {

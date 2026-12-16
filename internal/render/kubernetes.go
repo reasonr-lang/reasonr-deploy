@@ -812,13 +812,13 @@ func cnpgSpec(version string, n int) map[string]any {
 }
 
 // cnpgImage is CloudNativePG's image of the major version (from 19 only
-// the suffixed tags): the system one, on Debian trixie, has Barman Cloud,
-// which the operator's own archive runs in the instance. It stays a
-// release after the plugin took the archive: rolled back to the release
-// before, the operator archives again, and the primary it demotes
-// archives its last WAL in its image. The standard one then.
+// the suffixed tags): the standard one, on Debian trixie. The WAL archive
+// and the backups run in the Barman Cloud plugin's sidecar, not in the
+// instance; the system image, which carried Barman Cloud for the
+// operator's own archive, stayed one release (0.7.8) so a rollback to the
+// release before could archive again.
 func cnpgImage(version string) string {
-	return "ghcr.io/cloudnative-pg/postgresql:" + version + "-system-trixie"
+	return "ghcr.io/cloudnative-pg/postgresql:" + version + "-standard-trixie"
 }
 
 // pgParameters are a CloudNativePG cluster's: a major update's
