@@ -111,7 +111,7 @@ type Artifact struct {
 // Engine is how the engine runs.
 type Engine struct {
 	// Roles are the processes by their roles ("api", "timers,dispatch")
-	// and how many of each.
+	// and how many of each; 0 takes away a role the defaults give.
 	Roles map[string]int `yaml:"roles"`
 	// Migration is what a release's migration may do; nil — anything.
 	Migration *Migration `yaml:"migration"`
@@ -298,6 +298,13 @@ func Load(root, name string) (*Environment, error) {
 	}
 	if e.Engine.Config == "" {
 		e.Engine.Config = "engine.yaml"
+	}
+	// A role at 0 is not run: an environment takes away one of the
+	// defaults' (an engine kind without it).
+	for r, n := range e.Engine.Roles {
+		if n == 0 {
+			delete(e.Engine.Roles, r)
+		}
 	}
 	if len(e.Engine.Roles) == 0 {
 		e.Engine.Roles = map[string]int{"": 1}

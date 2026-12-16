@@ -27,7 +27,7 @@
   when: reasonr_engine.refuse_rows | default(0) | int > 0
   ansible.builtin.command: >-
     docker compose -f /opt/reasonr/engine/compose.yaml run --rm --no-deps
-    {{ engine_processes[0].name }}
+    {{ (engine_processes | rejectattr("state") | first).name }}
     migrate --plan --refuse-rows {{ reasonr_engine.refuse_rows }} --model /model --config /etc/reasonr/engine.yaml
   changed_when: false
   become: true
@@ -35,7 +35,7 @@
 - name: The migration first, once, before any process starts (plan 0042 §3.3)
   ansible.builtin.command: >-
     docker compose -f /opt/reasonr/engine/compose.yaml run --rm --no-deps
-    {{ engine_processes[0].name }}
+    {{ (engine_processes | rejectattr("state") | first).name }}
     migrate --model /model --config /etc/reasonr/engine.yaml
   become: true
   # Its output is the same with or without a change; a drift check
