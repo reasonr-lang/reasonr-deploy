@@ -22,6 +22,11 @@ name: reasonr-keycloak
       # through the database (JDBC_PING).
       KC_CACHE: ispn
       KC_CACHE_STACK: jdbc-ping
+      # Stopped, an instance first says it is not ready for 3 s while it
+      # still serves: the proxy, checking each 500 ms, sends the sign-ins
+      # to the other before it stops (compiler plan 0046, D4).
+      KC_SHUTDOWN_DELAY: 3s
+    stop_grace_period: 20s
 {% else %}
     ports: ["8180:8180"]
 {% endif %}
