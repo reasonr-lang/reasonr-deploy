@@ -1,8 +1,6 @@
 ---
+# The engine's processes restart one at a time, each ready again before
+# the next (compiler plan 0046): with the balancer before the api role's
+# instances, a rolling update fails no request.
 - name: Restart the engine
-  ansible.builtin.command: >-
-    {{ 'docker compose -f /opt/reasonr/engine/compose.yaml restart' if reasonr_engine.mode == 'compose'
-       else 'systemctl restart ' ~ (reasonr_engine.roles.keys() | map('regex_replace', ',', '-') | map('regex_replace', '^', 'reasonr-engine-') | join(' ')) }}
-  become: true
-  changed_when: true
-  failed_when: false
+  ansible.builtin.include_tasks: restart.yml

@@ -1,0 +1,19 @@
+---
+- name: "vault-{{ item }} recreated if changed"
+  ansible.builtin.include_tasks: "{{ role_path }}/../balancer/tasks/instance.yml"
+  vars: {part: vault, service: "vault-{{ item }}"}
+
+- name: "vault-{{ item }} unsealed and serving"
+  when: instance_recreated is changed
+  ansible.builtin.shell: |
+    for i in $(seq 1 90); do
+      s=$(curl -fsS http://127.0.0.1:1820{{ item }}/v1/sys/seal-status) || { sleep 1; continue; }
+      if echo "$s" | grep -q '"sealed":false'; then
+        curl -fsS -o /dev/null 'http://127.0.0.1:1820{{ item }}/v1/sys/health?standbyok=true' && exit 0
+      else
+        curl -fsS -X PUT http://127.0.0.1:1820{{ item }}/v1/sys/unseal -d '{"key":"{{ vault_keys_data['keys'][0] }}"}' >/dev/null || true
+      fi
+      sleep 1
+    done
+    exit 1
+  changed_when: false

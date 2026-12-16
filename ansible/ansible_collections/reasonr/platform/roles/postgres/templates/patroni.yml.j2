@@ -1,0 +1,62 @@
+# {{ ansible_managed }}
+# Patroni of pg{{ m }}-{{ i }} (compiler plan 0046): a cluster of the major
+# version {{ m }}, its members finding each other on the project's network,
+# its leader in etcd under a scope of its own — a cluster of the next major
+# runs beside it during a major update, filled by logical replication.
+{% set backed_up = reasonr_s3 is defined %}
+scope: reasonr-{{ m }}
+name: pg{{ m }}-{{ i }}
+restapi:
+  listen: 0.0.0.0:8008
+  connect_address: pg{{ m }}-{{ i }}:8008
+etcd3:
+  hosts: [{% for j in range(1, 4) %}etcd-{{ j }}:2379{{ ", " if not loop.last else "" }}{% endfor %}]
+bootstrap:
+  dcs:
+    ttl: 30
+    loop_wait: 10
+    retry_timeout: 10
+    maximum_lag_on_failover: 1048576
+    postgresql:
+      use_pg_rewind: true
+      parameters:
+        # logical: the next major's cluster subscribes to this one's tables
+        wal_level: logical
+        hot_standby: "on"
+        wal_log_hints: "on"
+        # A major update's subscriptions copy their tables in parallel, a
+        # temporary slot each: one at a time it took minutes on the pilot.
+        max_wal_senders: 32
+        max_replication_slots: 32
+        max_logical_replication_workers: 12
+        max_sync_workers_per_subscription: 3
+{% if m | int >= 18 %}
+        # A replication origin for each table being copied (PostgreSQL 18).
+        max_active_replication_origins: 32
+{% endif %}
+        # A slot left behind keeps the WAL it has not sent: past this it is
+        # given up rather than the disk filled and the cluster stopped.
+        max_slot_wal_keep_size: "{{ reasonr_postgres.slot_wal_keep | default('4GB') }}"
+{% if backed_up %}
+        # The WAL archived to the environment's S3 as it fills, or every 5
+        # minutes (plan 0042 §8), by whichever member leads.
+        archive_mode: "on"
+        archive_timeout: 300
+        archive_command: "barman-cloud-wal-archive --endpoint-url http://{{ reasonr_connections['s3'] }} --gzip s3://backups/postgres pg{{ m }} %p"
+{% endif %}
+  initdb: [{encoding: UTF8}, data-checksums]
+  post_bootstrap: /init/post-bootstrap.sh
+postgresql:
+  listen: 0.0.0.0:5432
+  connect_address: pg{{ m }}-{{ i }}:5432
+  data_dir: /var/lib/postgresql/data
+  bin_dir: /usr/lib/postgresql/{{ m }}/bin
+  pgpass: /tmp/pgpass
+  authentication:
+    superuser: {username: reasonr, password: "{{ reasonr_secrets['postgres-password'] }}"}
+    replication: {username: replicator, password: "{{ reasonr_secrets['postgres-password'] }}"}
+    rewind: {username: reasonr, password: "{{ reasonr_secrets['postgres-password'] }}"}
+  pg_hba:
+    - local all all trust
+    - host replication replicator all scram-sha-256
+    - host all all all scram-sha-256

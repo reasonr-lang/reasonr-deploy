@@ -201,11 +201,27 @@ func Connection(e *env.Environment, part string) string {
 	// PostgreSQL by Patroni on several hosts: every member, the client
 	// finds the primary (target_session_attrs=read-write in the DSN).
 	if d := e.Dependencies[part]; d != nil && part == "postgres" && d.Placement == env.Systemd && len(d.Hosts) > 1 {
-		members := make([]string, len(d.Hosts))
+		var members []string
+		// During a major update the serving cluster's first (compiler plan
+		// 0046): the new one is read-only to the engine's user until its
+		// cutover, then the old one is, and the client turns by itself.
+		if d.From != nil {
+			for i := range d.From.Hosts {
+				members = append(members, fmt.Sprintf("%s-from-%d:%d", part, i+1, Ports[part]))
+			}
+		}
 		for i := range d.Hosts {
-			members[i] = fmt.Sprintf("%s-%d:%d", part, i+1, Ports[part])
+			members = append(members, fmt.Sprintf("%s-%d:%d", part, i+1, Ports[part]))
 		}
 		return strings.Join(members, ",")
+	}
+	// CloudNativePG of several instances: the headless Service of the
+	// serving cluster's instances, every one an address the client tries
+	// for the primary (target_session_attrs=read-write) — at once once it
+	// is promoted, not after the operator moves its label (compiler plan
+	// 0046, D4).
+	if d := e.Dependencies[part]; d != nil && part == "postgres" && d.Placement == env.Kubernetes && d.Instances > 1 {
+		return fmt.Sprintf("postgres-members:%d", Ports[part])
 	}
 	return fmt.Sprintf("%s:%d", part, Ports[part])
 }
@@ -235,9 +251,23 @@ func ExtraHosts(e *env.Environment) []string {
 					out = append(out, fmt.Sprintf("%s-%d:%s", name, i+1, e.Inventory.Hosts[h].Address))
 				}
 			}
+			// A major update's serving cluster: each by <part>-from-<i>.
+			if f := d.From; f != nil && d.Placement == env.Systemd {
+				for i, h := range f.Hosts {
+					out = append(out, fmt.Sprintf("%s-from-%d:%s", name, i+1, e.Inventory.Hosts[h].Address))
+				}
+			}
 		}
 	}
-	if a := addr(e.Engine.Hosts); a != "" {
+	engineAt := addr(e.Engine.Hosts)
+	if b := e.Balancer; b != nil {
+		// The engine is reached through its balancer (compiler plan 0046).
+		engineAt = b.Address
+		if engineAt == "" {
+			engineAt = addr(b.Hosts)
+		}
+	}
+	if a := engineAt; a != "" {
 		out = append(out, "engine:"+a)
 		if h := hostOf(e.Domains.App); h != "" {
 			out = append(out, h+":"+a)
@@ -249,6 +279,104 @@ func ExtraHosts(e *env.Environment) []string {
 		}
 	}
 	return out
+}
+
+// Process is one of the engine's processes on a host: a role, or one
+// instance of an api role behind the balancer, each on a port of its own.
+type Process struct {
+	Name     string `yaml:"name"`     // engine-api-1: the Compose service and the unit (reasonr-<name>)
+	Roles    string `yaml:"roles"`    // --roles; "all" — every role
+	Listen   string `yaml:"listen"`   // --listen; "" — the configuration's address
+	Port     int    `yaml:"port"`     // where its /readyz answers on the host
+	API      bool   `yaml:"api"`      // it serves the API
+	Replicas int    `yaml:"replicas"` // Compose's replicas of a role that does not serve the API
+	// Hosts are the hosts it runs on.
+	Hosts []string `yaml:"hosts"`
+	// State: an instance of the role with state (compiler plan 0046): its
+	// directory outlives it (Compose: the volume Volume; Linux services:
+	// its StateDirectory); Env its number and directory.
+	State  bool              `yaml:"state"`
+	Volume string            `yaml:"volume"`
+	Env    map[string]string `yaml:"env"`
+}
+
+// Processes are the engine's processes on each host, in the order they
+// restart one at a time (compiler plan 0046): without a balancer a role
+// each, the API at the configuration's 8080; with one, an api role's
+// instances on 18081 and on, the balancer before them.
+func Processes(e *env.Environment) []Process {
+	roles := e.RoleNames()
+	var out []Process
+	// The role with state first (compiler plan 0046): its instances one at
+	// a time, each caught up before the next; then the others.
+	if sr := e.StateRoleName(); sr != "" {
+		st, base := e.Engine.State[sr], "engine-"+sr
+		if e.Deploy == env.Systemd {
+			for i, h := range st.Hosts {
+				out = append(out, Process{Name: base, Roles: sr, Listen: fmt.Sprintf(":%d", 8101), Port: 8101, Hosts: []string{h}, State: true,
+					Env: map[string]string{"REASONR_ROLE": sr, "REASONR_MEMBER": strconv.Itoa(i + 1), "REASONR_STATE": "/var/lib/reasonr-" + base}})
+			}
+		} else {
+			for i := range e.Engine.Roles[sr] {
+				name := fmt.Sprintf("%s-%d", base, i+1)
+				out = append(out, Process{Name: name, Roles: sr, Listen: fmt.Sprintf(":%d", 8101+i), Port: 8101 + i, Hosts: e.Engine.Hosts, State: true, Volume: name,
+					Env: map[string]string{"REASONR_ROLE": sr, "REASONR_MEMBER": strconv.Itoa(i + 1), "REASONR_STATE": "/var/lib/reasonr"}})
+			}
+		}
+	}
+	role := func(key string) map[string]string {
+		if e.StateRoleName() == "" {
+			return nil
+		}
+		return map[string]string{"REASONR_ROLE": key}
+	}
+	for i, r := range roles {
+		if _, state := e.Engine.State[r]; state {
+			continue
+		}
+		key := r
+		if key == "" {
+			key = "all"
+		}
+		base := "engine-" + strings.ReplaceAll(key, ",", "-")
+		n := e.Engine.Roles[r]
+		at := len(out)
+		switch {
+		case env.Serves(r) && e.Balancer != nil:
+			for j, port := range env.APIPorts(max(n, 1)) {
+				out = append(out, Process{Name: fmt.Sprintf("%s-%d", base, j+1), Roles: key, Listen: fmt.Sprintf(":%d", port), Port: port, API: true})
+			}
+		case env.Serves(r):
+			out = append(out, Process{Name: base, Roles: key, Port: Ports["engine"], API: true})
+		default:
+			// A process without the api role serves its health at a port of
+			// its own (several on one host).
+			out = append(out, Process{Name: base, Roles: key, Listen: fmt.Sprintf(":%d", 8081+i), Port: 8081 + i, Replicas: max(n, 1)})
+		}
+		for j := at; j < len(out); j++ {
+			out[j].Hosts, out[j].Env = e.Engine.Hosts, role(key)
+		}
+	}
+	return out
+}
+
+// StateMembers are the instances of the role with state as every engine
+// process reaches them: "1=engine-node-1,…" in Compose (its services),
+// "1=10.0.0.1,…" on Linux services (its hosts' addresses); "" — no role
+// with state.
+func StateMembers(e *env.Environment) string {
+	var parts []string
+	for _, p := range Processes(e) {
+		if !p.State {
+			continue
+		}
+		host := p.Name
+		if e.Deploy == env.Systemd {
+			host = e.Inventory.Hosts[p.Hosts[0]].Address
+		}
+		parts = append(parts, p.Env["REASONR_MEMBER"]+"="+host)
+	}
+	return strings.Join(parts, ",")
 }
 
 func hostOf(u string) string {
@@ -279,6 +407,17 @@ func Ansible(e *env.Environment, out string) ([]string, error) {
 	groups := map[string][]string{}
 	if !hostedOnly {
 		groups["engine"] = e.Engine.Hosts
+		// The hosts of the role with state run the engine too.
+		if sr := e.StateRoleName(); sr != "" {
+			for _, h := range e.Engine.State[sr].Hosts {
+				if !slices.Contains(groups["engine"], h) {
+					groups["engine"] = append(slices.Clone(groups["engine"]), h)
+				}
+			}
+		}
+		if e.Balancer != nil {
+			groups["balancer"] = e.Balancer.Hosts
+		}
 	}
 	for _, name := range e.Names() {
 		d := e.Dependencies[name]
@@ -342,7 +481,15 @@ func Ansible(e *env.Environment, out string) ([]string, error) {
 			}
 			return map[string]any{"hosts": m}
 		}
-		children["etcd_cluster"] = set(etcdHosts(e, d.Hosts))
+		etcd := d.Etcd
+		if len(etcd) == 0 {
+			etcd = etcdHosts(e, d.Hosts)
+		}
+		children["etcd_cluster"] = set(etcd)
+		if f := d.From; f != nil {
+			// A major update's serving cluster (compiler plan 0046).
+			children["reasonr_postgres_from"] = set(f.Hosts)
+		}
 		children["master"] = set(d.Hosts[:1])
 		children["replica"] = set(d.Hosts[1:])
 		children["postgres_cluster"] = map[string]any{"children": map[string]any{"master": nil, "replica": nil}}
@@ -394,12 +541,23 @@ func Ansible(e *env.Environment, out string) ([]string, error) {
 	for k, v := range e.Engine.Env {
 		envVars[k] = refRe.ReplaceAllString(v, "{{ reasonr_$1['$2'] }}")
 	}
+	if m := StateMembers(e); m != "" {
+		envVars["REASONR_MEMBERS"] = m
+	}
+	procs := Processes(e)
+	refuse := int64(0)
+	if m := e.Engine.Migration; m != nil {
+		refuse = m.RefuseRows
+	}
 	vars["reasonr_engine"] = map[string]any{
-		"env":    envVars,
-		"mode":   e.Deploy,
-		"roles":  roles,
-		"config": string(config),
-		"model":  e.Path(e.Artifact.Model),
+		"refuse_rows": refuse,
+		"env":         envVars,
+		"mode":        e.Deploy,
+		"processes":   procs,
+		"after":       e.Engine.After,
+		"roles":       roles,
+		"config":      string(config),
+		"model":       e.Path(e.Artifact.Model),
 	}
 	mods, err := Modules(e.Path(e.Artifact.Model))
 	if err != nil {
@@ -422,9 +580,12 @@ func Ansible(e *env.Environment, out string) ([]string, error) {
 	vars["reasonr_services"] = services
 	for _, name := range e.Names() {
 		d := e.Dependencies[name]
-		v := map[string]any{"mode": d.Placement, "version": d.Version}
+		v := map[string]any{"mode": d.Placement, "version": d.Version, "instances": max(d.Instances, 1)}
 		if d.Server != "" {
 			v["server"] = d.Server
+		}
+		if f := d.From; f != nil && d.Placement == env.Systemd {
+			v["from"] = map[string]any{"version": f.Version, "scope": patroniScope(e, f.Cluster)}
 		}
 		var realms []string
 		for _, r := range d.Realms {
@@ -449,11 +610,31 @@ func Ansible(e *env.Environment, out string) ([]string, error) {
 		sv[n] = l
 	}
 	vars["reasonr_secrets"] = sv
+	if b := e.Balancer; b != nil && !hostedOnly {
+		var servers []string
+		for _, h := range e.Engine.Hosts {
+			for _, p := range procs {
+				if p.API {
+					servers = append(servers, fmt.Sprintf("%s:%d", e.Inventory.Hosts[h].Address, p.Port))
+				}
+			}
+		}
+		vars["reasonr_balancer"] = map[string]any{"mode": b.Placement, "version": b.Version, "address": b.Address, "servers": servers}
+	}
 	if pgPatroni {
 		d := e.Dependencies["postgres"]
 		v, _ := strconv.Atoi(d.Version)
 		vars["postgresql_version"] = v
-		vars["patroni_cluster_name"] = "reasonr-" + e.Name
+		vars["patroni_cluster_name"] = patroniScope(e, d.Cluster)
+		if f := d.From; f != nil {
+			// The cluster beside the serving one takes its etcd as it is.
+			var etcd []any
+			for _, h := range d.Etcd {
+				etcd = append(etcd, map[string]any{"host": e.Inventory.Hosts[h].Address, "port": 2379})
+			}
+			vars["dcs_exists"] = true
+			vars["patroni_etcd_hosts"] = etcd
+		}
 		vars["postgresql_users"] = []any{map[string]any{"name": "reasonr", "password": "{{ reasonr_secrets['postgres-password'] }}", "flags": "LOGIN"}}
 		var dbs []any
 		for _, db := range []string{"reasonr", "audit", "keycloak"} {
@@ -534,12 +715,71 @@ func Ansible(e *env.Environment, out string) ([]string, error) {
 			"roles":  []string{"reasonr.platform.engine"},
 		})
 	}
-	// The backups (plan 0042 §8), where the environment has its S3.
-	if _, ok := groups["s3"]; ok && !hostedOnly {
+	// A kind's own steps after the rollout (engine.after), once every host
+	// has the release.
+	if len(e.Engine.After) > 0 && !hostedOnly {
+		plays = append(plays, map[string]any{
+			"name":  "the engine's steps after the rollout",
+			"hosts": "reasonr_engine[0]",
+			"tasks": []any{
+				map[string]any{"name": "This host's processes", "ansible.builtin.set_fact": map[string]any{
+					"engine_processes": "{{ reasonr_engine.processes | selectattr('hosts', 'contains', inventory_hostname) | list }}"}},
+				map[string]any{"name": "The steps", "ansible.builtin.include_role": map[string]any{"name": "reasonr.platform.engine", "tasks_from": "after.yml"}},
+			},
+		})
+	}
+	// The balancer after the engine: a layout gaining it frees the port of
+	// the api role's single instance only once the engine's play removed
+	// that instance; once there, HAProxy runs through the engine's rolling
+	// update and takes a new configuration without dropping a connection.
+	if e.Balancer != nil && !hostedOnly {
+		plays = append(plays, map[string]any{
+			"name":  "the balancer",
+			"hosts": "reasonr_balancer",
+			"roles": []string{"reasonr.platform.balancer"},
+		})
+	}
+	// Every balancer reaches the engine, the standby ones too: one that
+	// cannot is found now, not when the floating address moves to it.
+	if e.Balancer != nil && !hostedOnly {
+		plays = append(plays, map[string]any{
+			"name":         "every balancer reaches the engine",
+			"hosts":        "reasonr_balancer",
+			"gather_facts": false,
+			"tasks": []any{map[string]any{
+				"name":                "The engine's readiness through this host's balancer",
+				"ansible.builtin.uri": map[string]any{"url": "http://127.0.0.1:{{ reasonr_balancer_port | default(8080) }}/readyz"},
+				"register":            "through",
+				"until":               "through.status == 200",
+				"retries":             30,
+				"delay":               2,
+				"check_mode":          false,
+			}},
+		})
+	}
+	// A major update of PostgreSQL on Linux services turns to the cluster
+	// beside once the engine names both (compiler plan 0046).
+	if d := e.Dependencies["postgres"]; pgPatroni && d.From != nil {
+		plays = append(plays, map[string]any{
+			"name": "the PostgreSQL cluster beside turned to", "hosts": "reasonr_postgres", "gather_facts": false,
+			"tasks": []any{map[string]any{"name": "The cutover",
+				"ansible.builtin.include_role": map[string]any{"name": "reasonr.platform.postgres", "tasks_from": "beside.yml"},
+				"vars":                         map[string]any{"beside_step": "cutover"}}},
+		})
+	}
+	// The backups (plan 0042 §8), where the environment has its S3 on its
+	// hosts. Beside Kubernetes too: PostgreSQL archives its WAL there from
+	// its start, and no Kubernetes backup has that S3 (the tenants' exports
+	// are not made then).
+	if _, ok := groups["s3"]; ok {
 		if _, ok := groups["postgres"]; ok {
+			hosts := "reasonr_postgres:reasonr_vault:reasonr_engine"
+			if hostedOnly {
+				hosts = "reasonr_postgres:reasonr_vault"
+			}
 			plays = append(plays, map[string]any{
 				"name":  "the backups",
-				"hosts": "reasonr_postgres:reasonr_vault:reasonr_engine",
+				"hosts": hosts,
 				"roles": []string{"reasonr.platform.backup"},
 			})
 		}
@@ -618,21 +858,14 @@ func jumpArgs(host env.Host) string {
 	return `-o ProxyCommand="` + args + " " + addr + `"`
 }
 
-// etcdHosts are Patroni's consensus: the cluster's hosts, and while they
-// are fewer than three, the other Linux services' hosts up to three, so a
-// two-member cluster keeps its quorum when one host goes.
-func etcdHosts(e *env.Environment, pg []string) []string {
-	hosts := append([]string(nil), pg...)
-	for _, name := range e.Names() {
-		d := e.Dependencies[name]
-		if d.Placement != env.Systemd {
-			continue
-		}
-		for _, h := range d.Hosts {
-			if len(hosts) < 3 && !slices.Contains(hosts, h) {
-				hosts = append(hosts, h)
-			}
-		}
+// patroniScope is the Patroni cluster's name of the environment's
+// PostgreSQL cluster (postgres by default).
+func patroniScope(e *env.Environment, cluster string) string {
+	if cluster == "" || cluster == "postgres" {
+		return "reasonr-" + e.Name
 	}
-	return hosts
+	return "reasonr-" + e.Name + "-" + cluster
 }
+
+// etcdHosts are Patroni's consensus (env.EtcdHosts).
+func etcdHosts(e *env.Environment, pg []string) []string { return env.EtcdHosts(e, pg) }

@@ -1,0 +1,30 @@
+---
+# One instance of a dependency in several (compiler plan 0046), recreated
+# when its Compose configuration changed — the hash Compose gives it now
+# against its container's — and awaited healthy before the role goes on.
+# Vars: part (the project /opt/reasonr/<part>), service.
+- name: "{{ service }} recreated if changed"
+  ansible.builtin.shell:
+    cmd: |
+      f=/opt/reasonr/{{ part }}/compose.yaml
+      want=$(docker compose -f $f config --hash {{ service }} | awk '{print $2}')
+      have=$(docker inspect -f '{{ '{{' }} index .Config.Labels "com.docker.compose.config-hash" {{ '}}' }}' $(docker compose -f $f ps -q {{ service }}) 2>/dev/null)
+      [ "$want" = "$have" ] && exit 0
+      docker compose -f $f up -d --no-deps {{ service }}
+      # Healthy, by its own check: compose's --wait takes a container that
+      # keeps restarting for one coming up; the next instance waits for this.
+      for i in $(seq 1 600); do
+        h=$(docker inspect -f '{{ '{{' }} if .State.Health {{ '}}' }}{{ '{{' }} .State.Health.Status {{ '}}' }}{{ '{{' }} else {{ '}}' }}{{ '{{' }} .State.Status {{ '}}' }}{{ '{{' }} end {{ '}}' }} {{ '{{' }} .RestartCount {{ '}}' }}' $(docker compose -f $f ps -q {{ service }}))
+        case "$h" in
+          # healthy by its check, or running when it has none (a proxy)
+          "healthy "*|"running 0") echo recreated; exit 0 ;;
+          *" 0") ;;
+          *) echo "{{ service }} restarts: $h" >&2; exit 1 ;;
+        esac
+        sleep 1
+      done
+      echo "{{ service }} not healthy in 600 s" >&2
+      exit 1
+  register: instance_recreated
+  changed_when: "'recreated' in instance_recreated.stdout"
+  become: true

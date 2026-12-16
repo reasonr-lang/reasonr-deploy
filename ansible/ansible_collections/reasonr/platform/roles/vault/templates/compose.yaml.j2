@@ -2,8 +2,36 @@
 # Vault with its raft storage on the host; initialised and unsealed by the
 # role, the unseal key kept out of the host (reasonr_vault.unseal_file on
 # the controller). The transit key "reasonr" is the KMS's master key.
+{% set n = reasonr_vault.instances | default(1) | int %}
 name: reasonr-vault
 services:
+{% if n > 1 %}
+  # A raft cluster of {{ n }} (compiler plan 0046): the instances join each
+  # other on the project's network, the clients reach the proxy at 8200,
+  # the role each instance on the host's loopback.
+{% for i in range(1, n + 1) %}
+  vault-{{ i }}:
+    image: hashicorp/vault:{{ reasonr_vault.version }}
+    restart: unless-stopped
+    extra_hosts: {{ reasonr_extra_hosts | default([]) | to_json }}
+    command: ["server"]
+    cap_add: [IPC_LOCK]
+    environment:
+      VAULT_LOCAL_CONFIG: '{"storage": {"raft": {"path": "/vault/file", "node_id": "vault-{{ i }}", "retry_join": [{% for j in range(1, n + 1) %}{"leader_api_addr": "http://vault-{{ j }}:8200"}{{ "," if not loop.last else "" }}{% endfor %}]}}, "listener": [{"tcp": {"address": "0.0.0.0:8200", "tls_disable": true}}], "api_addr": "http://vault-{{ i }}:8200", "cluster_addr": "http://vault-{{ i }}:8201", "disable_mlock": true, "ui": false}'
+    ports: ["127.0.0.1:1820{{ i }}:8200"]
+    volumes: ["data-{{ i }}:/vault/file"]
+    healthcheck: {test: ["CMD-SHELL", "wget -qO- 'http://127.0.0.1:8200/v1/sys/health?uninitcode=200&sealedcode=200&standbyok=true' >/dev/null"], interval: 2s, retries: 60}
+{% endfor %}
+  proxy:
+    image: haproxy:{{ reasonr_proxy_version | default('3.2') }}
+    restart: unless-stopped
+    ports: ["8200:8200"]
+    volumes: ["./proxy:/usr/local/etc/haproxy:ro"]
+volumes:
+{% for i in range(1, n + 1) %}
+  data-{{ i }}: {}
+{% endfor %}
+{% else %}
   vault:
     image: hashicorp/vault:{{ reasonr_vault.version }}
     restart: unless-stopped
@@ -17,3 +45,4 @@ services:
     healthcheck: {test: ["CMD-SHELL", "wget -qO- 'http://127.0.0.1:8200/v1/sys/health?uninitcode=200&sealedcode=200' >/dev/null"], interval: 2s, retries: 60}
 volumes:
   data: {}
+{% endif %}

@@ -1,0 +1,26 @@
+---
+# A process recreated when its Compose configuration changed: the hash
+# Compose gives it now against the one its container was made with.
+- name: "{{ process.name }} recreated if changed"
+  ansible.builtin.shell: |
+    f=/opt/reasonr/engine/compose.yaml
+    want=$(docker compose -f $f config --hash {{ process.name }} | awk '{print $2}')
+    have=$(docker inspect -f '{{ '{{' }} index .Config.Labels "com.docker.compose.config-hash" {{ '}}' }}' $(docker compose -f $f ps -q {{ process.name }}) 2>/dev/null)
+    [ "$want" = "$have" ] && exit 0
+    docker compose -f $f up -d --no-deps {{ process.name }}
+    echo recreated
+  register: recreated
+  changed_when: "'recreated' in recreated.stdout"
+  become: true
+
+- name: "{{ process.name }} ready"
+  ansible.builtin.uri:
+    url: "http://{{ reasonr_address }}:{{ process.port }}/readyz"
+  register: ready
+  until: ready.status == 200
+  retries: 90
+  delay: 1
+  # An instance of the role with state is ready once caught up with the
+  # others; one made new (the first start) waits for none: its cluster
+  # forms of all of them.
+  when: (process.api or process.state) and recreated is changed

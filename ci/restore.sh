@@ -118,3 +118,55 @@ fi
 rto=$(( $(date +%s) - started ))
 say "ready: the time to recover $((rto / 60))m$((rto % 60))s"
 echo "RTO=$rto"
+
+# The drill's update under load (compiler plan 0046 §7): the platform's
+# probe (deploy/probe.yaml, its person's password in PROBE_PASSWORD) runs
+# from a pod of the restored environment against its own API while its
+# PostgreSQL's primary is switched over and its engine rolled; a failed
+# action fails the drill.
+if [ "${DRILL:-}" = true ] && [ -f deploy/probe.yaml ] && [ -n "${PROBE_PASSWORD:-}" ]; then
+  arch=$(kubectl get node -o jsonpath='{.items[0].status.nodeInfo.architecture}')
+  bin=${REASONR_DEPLOY_PROBE_BIN:-$REASONR_DEPLOY_BIN}
+  if [ -z "${REASONR_DEPLOY_PROBE_BIN:-}" ] && [ "${REASONR_DEPLOY_PLATFORM:-}" != "linux/$arch" ]; then
+    echo "restore: the probe runs in the cluster: set REASONR_DEPLOY_PROBE_BIN to a linux/$arch build of reasonr-deploy" >&2
+    exit 1
+  fi
+  kubectl -n "$ns" run drill-probe --image=busybox:1.37 --restart=Never --command -- sleep 3600 >/dev/null
+  kubectl -n "$ns" wait --for=condition=ready pod/drill-probe --timeout=5m >/dev/null
+  kubectl -n "$ns" cp "$bin" drill-probe:/probe >/dev/null
+  kubectl -n "$ns" cp deploy/probe.yaml drill-probe:/probe.yaml >/dev/null
+  report=$(mktemp)
+  printf '%s\n' "$PROBE_PASSWORD" | kubectl -n "$ns" exec -i drill-probe -- sh -c \
+    'read -r PROBE_PASSWORD; export PROBE_PASSWORD; chmod +x /probe; exec /probe probe --config /probe.yaml --url http://engine:8080 --sso http://keycloak:8180 --duration 30m' >"$report" 2>&1 &
+  probe=$!
+  sleep 20
+  cluster=$(kubectl -n "$ns" get clusters.postgresql.cnpg.io -o jsonpath='{.items[0].metadata.name}')
+  primary() { kubectl -n "$ns" get pod -l "cnpg.io/cluster=$cluster,cnpg.io/instanceRole=primary" -o jsonpath='{.items[0].metadata.name}' 2>/dev/null; }
+  was=$(primary)
+  replica=$(kubectl -n "$ns" get pod -l "cnpg.io/cluster=$cluster,cnpg.io/instanceRole=replica" -o jsonpath='{.items[0].metadata.name}' 2>/dev/null || true)
+  if [ -n "$replica" ]; then
+    kubectl -n "$ns" patch "clusters.postgresql.cnpg.io/$cluster" --subresource=status --type merge \
+      -p "{\"status\":{\"targetPrimary\":\"$replica\"}}" >/dev/null
+    until [ "$(primary)" = "$replica" ] &&
+      [ "$(kubectl -n "$ns" get "clusters.postgresql.cnpg.io/$cluster" -o jsonpath='{.status.phase}')" = "Cluster in healthy state" ]; do sleep 2; done
+    say "PostgreSQL switched over: $was -> $replica"
+  else
+    say "PostgreSQL in one instance: no switchover"
+  fi
+  sleep 20
+  for d in $(engines "$ns"); do
+    kubectl -n "$ns" rollout restart "$d" >/dev/null
+    kubectl -n "$ns" rollout status "$d" --timeout=15m >/dev/null
+  done
+  say "the engine rolled"
+  sleep 20
+  kubectl -n "$ns" exec drill-probe -- pkill -INT -f "/probe probe" >/dev/null 2>&1 || true
+  status=0
+  wait "$probe" || status=$?
+  cat "$report"
+  if [ "$status" != 0 ]; then
+    say "the update under load failed (the probe's report above)"
+    exit 1
+  fi
+  say "the update under load: no failed action"
+fi

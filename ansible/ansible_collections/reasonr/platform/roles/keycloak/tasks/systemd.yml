@@ -65,12 +65,15 @@
   loop: "{{ reasonr_keycloak.realms | default([]) }}"
   become: true
 
+# The writable member found again each second, not each ten (a switchover,
+# a major update's cutover), and one that does not answer given up in a
+# second: a sign-in waits that long at most.
 - name: Its settings
   ansible.builtin.copy:
     dest: /etc/default/keycloak
     content: |
       KC_DB=postgres
-      KC_DB_URL=jdbc:postgresql://{{ reasonr_connections['postgres'] }}/keycloak?targetServerType=primary
+      KC_DB_URL=jdbc:postgresql://{{ reasonr_connections['postgres'] }}/keycloak?targetServerType=primary&hostRecheckSeconds=1&connectTimeout=1
       KC_DB_USERNAME=reasonr
       KC_DB_PASSWORD={{ reasonr_secrets['postgres-password'] }}
       KC_BOOTSTRAP_ADMIN_USERNAME=admin

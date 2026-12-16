@@ -9,7 +9,9 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"sort"
+	"strconv"
 	"strings"
 
 	"github.com/tycheg/reasonr-deploy/internal/env"
@@ -140,6 +142,47 @@ func Environment(e *env.Environment, manifest string) []Problem {
 			if name == "postgres" && d.Placement == env.Systemd {
 				oneDistribution(e, d.Hosts, errf)
 			}
+			if d.Cluster != "" || d.From != nil || len(d.Etcd) > 0 {
+				onHosts := d.Placement == env.Systemd
+				switch f := d.From; {
+				case name != "postgres" || (d.Placement != env.Kubernetes && !onHosts):
+					errf("dependencies.%s: cluster and from are PostgreSQL's in Kubernetes and on Linux services", name)
+				case len(d.Etcd) > 0 && !onHosts:
+					errf("dependencies.%s: etcd is Patroni's on Linux services", name)
+				case f != nil && !onHosts && (f.Cluster == "" || f.Version == ""):
+					errf("dependencies.%s.from: the serving cluster's name and version", name)
+				case f != nil && onHosts && (f.Version == "" || len(f.Hosts) == 0):
+					errf("dependencies.%s.from: the serving cluster's version and hosts", name)
+				case f != nil && onHosts && slices.ContainsFunc(f.Hosts, func(h string) bool { return slices.Contains(d.Hosts, h) }):
+					errf("dependencies.%s: the new cluster's hosts are none of from's: a host runs one Patroni", name)
+				case f != nil && onHosts && len(d.Hosts) < 2:
+					errf("dependencies.%s: a cluster beside is for several hosts; one host's major update is pg_upgrade's", name)
+				case f != nil && onHosts && len(d.Etcd) == 0:
+					errf("dependencies.%s: name Patroni's etcd hosts (etcd: %v): the new cluster takes the old one's, and they stay when from goes", name, env.EtcdHosts(e, f.Hosts))
+				case f != nil && f.Cluster == cmpOr(d.Cluster, "postgres"):
+					errf("dependencies.%s: the new cluster needs a name of its own (cluster), not %s", name, f.Cluster)
+				case f != nil && atoi(f.Version) >= atoi(d.Version):
+					errf("dependencies.%s.from: version %s is not older than %s: a major update goes up", name, f.Version, d.Version)
+				}
+			}
+			if f := d.From; f != nil && d.Placement == env.Systemd {
+				hosts(e, "dependencies."+name+".from", f.Hosts, errf)
+			}
+			if len(d.Etcd) > 0 {
+				hosts(e, "dependencies."+name+".etcd", d.Etcd, errf)
+			}
+			if d.Instances > 1 {
+				switch min, ok := env.MinInstances[name]; {
+				case d.Placement != env.Compose && d.Placement != env.Kubernetes:
+					errf("dependencies.%s: instances are Compose's and Kubernetes'; on hosts each host runs one", name)
+				case !ok:
+					errf("dependencies.%s: no several instances of it yet", name)
+				case d.Instances < min:
+					errf("dependencies.%s: %d instances: at least %d", name, d.Instances, min)
+				case d.Placement == env.Compose && len(d.Hosts) != 1:
+					errf("dependencies.%s: several instances run on one host", name)
+				}
+			}
 			versions(name, d.Version, errf, warnf)
 		case env.Managed:
 			if d.Connection == "" {
@@ -166,6 +209,25 @@ func Environment(e *env.Environment, manifest string) []Problem {
 	if e.Deploy != env.Kubernetes {
 		hosts(e, "engine", e.Engine.Hosts, errf)
 	}
+	if b := e.Balancer; b != nil {
+		switch {
+		case e.Deploy == env.Kubernetes:
+			errf("balancer: in Kubernetes the engine's Service balances: no balancer")
+		case b.Placement != env.Compose && b.Placement != env.Systemd:
+			errf("balancer: placement %q: compose or systemd", b.Placement)
+		case !supports(e.Deploy, b.Placement):
+			errf("balancer: placement %s with the engine on %s is not supported (plan 0042 §4)", b.Placement, e.Deploy)
+		}
+		if e.Deploy != env.Kubernetes {
+			hosts(e, "balancer", b.Hosts, errf)
+		}
+		if len(b.Hosts) > 1 && b.Address == "" {
+			errf("balancer: over %d hosts it needs the floating address keepalived keeps (address)", len(b.Hosts))
+		}
+		if b.Version == "" {
+			errf("balancer: no version")
+		}
+	}
 	vars, _ := needs.EnvVars(config)
 	for _, v := range vars {
 		if _, ok := e.Engine.Env[v]; !ok {
@@ -191,6 +253,12 @@ func Environment(e *env.Environment, manifest string) []Problem {
 				if ref[2] != "engine" && e.Dependencies[ref[2]] == nil {
 					errf("engine.env.%s: ${connections.%s}: no such dependency", v, ref[2])
 				}
+				// Every member of the cluster: the client must take the
+				// writable one, or it writes to a replica.
+				if d := e.Dependencies[ref[2]]; ref[2] == "postgres" && d != nil && pgMembers(d) &&
+					!strings.Contains(text, "target_session_attrs=read-write") && !strings.Contains(text, "target_session_attrs=primary") {
+					errf("engine.env.%s: ${connections.postgres} names every member of PostgreSQL's cluster: add target_session_attrs=read-write to the DSN", v)
+				}
 			case "secrets":
 				if !e.HasSecret(ref[2]) {
 					errf("engine.env.%s: ${secrets.%s}: not in secrets.yaml", v, ref[2])
@@ -203,9 +271,38 @@ func Environment(e *env.Environment, manifest string) []Problem {
 			errf("engine.roles.%s: at least one process", role)
 		}
 		for _, r := range strings.Split(role, ",") {
-			if r != "" && !contains([]string{"api", "timers", "dispatch"}, strings.TrimSpace(r)) {
-				errf("engine.roles: %q is not a role: api, timers, dispatch", r)
+			if _, state := e.Engine.State[role]; r != "" && !state && !contains([]string{"api", "timers", "dispatch"}, strings.TrimSpace(r)) {
+				errf("engine.roles: %q is not a role: api, timers, dispatch, or one of engine.state", r)
 			}
+		}
+	}
+	if len(e.Engine.State) > 1 {
+		errf("engine.state: one role with state")
+	}
+	for role, st := range e.Engine.State {
+		n, ok := e.Engine.Roles[role]
+		switch {
+		case !ok:
+			errf("engine.state.%s: not in engine.roles", role)
+		case strings.Contains(role, ","):
+			errf("engine.state.%s: a role with state runs alone in its process", role)
+		case len(st.Ports) == 0:
+			errf("engine.state.%s: no ports — the ports its instances reach each other at", role)
+		case e.Deploy == env.Systemd && len(st.Hosts) != n:
+			errf("engine.state.%s.hosts: an instance on each of its %d hosts (engine.roles.%s)", role, n, role)
+		case e.Deploy != env.Systemd && len(st.Hosts) > 0:
+			errf("engine.state.%s.hosts: only on Linux services; engine.roles counts its instances", role)
+		}
+		if e.Deploy == env.Systemd {
+			hosts(e, "engine.state."+role, st.Hosts, errf)
+		}
+		if n%2 == 0 {
+			errf("engine.state.%s: %d instances — an odd number keeps a majority when one stops", role, n)
+		}
+	}
+	for i, cmd := range e.Engine.After {
+		if len(cmd) == 0 {
+			errf("engine.after[%d]: an empty command", i)
 		}
 	}
 	if e.Deploy != env.Kubernetes && e.Inventory != nil {
@@ -217,6 +314,19 @@ func Environment(e *env.Environment, manifest string) []Problem {
 	}
 	sort.SliceStable(ps, func(i, j int) bool { return ps[i].Error && !ps[j].Error })
 	return ps
+}
+
+// pgMembers reports whether the engine reaches PostgreSQL by every member
+// of its cluster (Patroni on several hosts, CloudNativePG of several
+// instances), not by one address.
+func pgMembers(d *env.Dependency) bool {
+	switch d.Placement {
+	case env.Systemd:
+		return len(d.Hosts) > 1
+	case env.Kubernetes:
+		return d.Instances > 1
+	}
+	return false
 }
 
 func hosts(e *env.Environment, what string, list []string, errf func(string, ...any)) {
@@ -290,4 +400,16 @@ func rel(e *env.Environment, file string) string {
 		return r
 	}
 	return file
+}
+
+func cmpOr(a, b string) string {
+	if a != "" {
+		return a
+	}
+	return b
+}
+
+func atoi(s string) int {
+	n, _ := strconv.Atoi(strings.SplitN(s, ".", 2)[0])
+	return n
 }

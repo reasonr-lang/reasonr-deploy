@@ -14,9 +14,36 @@
   become: true
 
 - name: The s3 up, healthy
+  when: reasonr_s3.instances | default(1) | int == 1
   community.docker.docker_compose_v2:
     project_src: /opt/reasonr/s3
     state: present
     wait: true
     wait_timeout: 300
   become: true
+
+# Several instances (compiler plan 0046): the new ones made together (the
+# store forms its quorum), a changed one recreated at a time, healthy in
+# the store again before the next.
+- name: The s3 in several instances
+  when: reasonr_s3.instances | default(1) | int > 1
+  block:
+    - name: The proxy
+      ansible.builtin.include_tasks: "{{ role_path }}/../balancer/tasks/proxy.yml"
+      vars:
+        part: s3
+        proxy: {name: s3, mode: http, port: 9000, check: /health/ready, servers: "{{ range(1, reasonr_s3.instances + 1) | map('string') | map('regex_replace', '^', 's3-') | list }}"}
+    - name: The new instances up, none recreated
+      community.docker.docker_compose_v2:
+        project_src: /opt/reasonr/s3
+        state: present
+        recreate: never
+        remove_orphans: true
+        # Not awaited here: a store that needs its quorum comes up with all
+        # its members, and an unhealthy one is found below, before the next.
+        wait: false
+      become: true
+    - name: The changed instances, one at a time
+      ansible.builtin.include_tasks: "{{ role_path }}/../balancer/tasks/instance.yml"
+      vars: {part: s3, service: "s3-{{ item }}"}
+      loop: "{{ range(1, reasonr_s3.instances + 1) | list }}"

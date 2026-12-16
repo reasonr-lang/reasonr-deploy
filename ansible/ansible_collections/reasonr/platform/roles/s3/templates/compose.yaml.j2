@@ -1,6 +1,34 @@
 # {{ ansible_managed }}
+{% set n = reasonr_s3.instances | default(1) | int %}
 name: reasonr-s3
 services:
+{% if n > 1 %}
+  # One distributed store of {{ n }} instances, a drive each, erasure-coded
+  # (compiler plan 0046): they reach each other on the project's network,
+  # the clients the proxy at the usual port.
+{% for i in range(1, n + 1) %}
+  s3-{{ i }}:
+    image: rustfs/rustfs:{{ reasonr_s3.version }}
+    restart: unless-stopped
+    extra_hosts: {{ reasonr_extra_hosts | default([]) | to_json }}
+    environment:
+      RUSTFS_ACCESS_KEY: "{{ reasonr_secrets['s3-access-key'] }}"
+      RUSTFS_SECRET_KEY: "{{ reasonr_secrets['s3-secret-key'] }}"
+      RUSTFS_VOLUMES: "http://s3-{1...{{ n }}}:9000/data"
+      RUSTFS_ADDRESS: ":9000"
+    volumes: ["data-{{ i }}:/data"]
+    healthcheck: {test: ["CMD-SHELL", "curl -sf http://127.0.0.1:9000/health/ready || wget -qO- http://127.0.0.1:9000/health/ready"], interval: 2s, retries: 120}
+{% endfor %}
+  proxy:
+    image: haproxy:{{ reasonr_proxy_version | default('3.2') }}
+    restart: unless-stopped
+    ports: ["9000:9000"]
+    volumes: ["./proxy:/usr/local/etc/haproxy:ro"]
+volumes:
+{% for i in range(1, n + 1) %}
+  data-{{ i }}: {}
+{% endfor %}
+{% else %}
   rustfs:
     image: rustfs/rustfs:{{ reasonr_s3.version }}
     restart: unless-stopped
@@ -12,6 +40,7 @@ services:
       RUSTFS_ADDRESS: ":9000"
     ports: ["9000:9000"]
     volumes: ["data:/data"]
-    healthcheck: {test: ["CMD-SHELL", "curl -sf http://127.0.0.1:9000/health || wget -qO- http://127.0.0.1:9000/health"], interval: 2s, retries: 60}
+    healthcheck: {test: ["CMD-SHELL", "curl -sf http://127.0.0.1:9000/health/ready || wget -qO- http://127.0.0.1:9000/health/ready"], interval: 2s, retries: 60}
 volumes:
   data: {}
+{% endif %}

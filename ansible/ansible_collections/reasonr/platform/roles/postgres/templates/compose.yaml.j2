@@ -1,9 +1,76 @@
 # {{ ansible_managed }}
-name: reasonr-postgres
 {% set backed_up = reasonr_s3 is defined %}
+{% set n = reasonr_postgres.instances | default(1) | int %}
+name: reasonr-postgres
+{% macro backup_env() %}
+{% if backed_up %}
+      PGUSER: reasonr
+      AWS_ACCESS_KEY_ID: "{{ reasonr_secrets['s3-access-key'] }}"
+      AWS_SECRET_ACCESS_KEY: "{{ reasonr_secrets['s3-secret-key'] }}"
+      AWS_DEFAULT_REGION: us-east-1
+      S3_ENDPOINT: "http://{{ reasonr_connections['s3'] }}"
+{% endif %}
+{% endmacro %}
 services:
+{% if n > 1 %}
+  # PostgreSQL in {{ n }} instances under Patroni, its leader kept in an etcd
+  # of three (compiler plan 0046); the clients reach the proxy at 5432,
+  # which sends them to the serving cluster's leader alone. During a major
+  # update the next major's cluster runs beside it.
+{% for j in range(1, 4) %}
+  etcd-{{ j }}:
+    image: quay.io/coreos/etcd:{{ reasonr_etcd_version | default('v3.5.21') }}
+    restart: unless-stopped
+    command: [etcd, --name, etcd-{{ j }}, --data-dir, /etcd-data,
+              --listen-client-urls, "http://0.0.0.0:2379", --advertise-client-urls, "http://etcd-{{ j }}:2379",
+              --listen-peer-urls, "http://0.0.0.0:2380", --initial-advertise-peer-urls, "http://etcd-{{ j }}:2380",
+              --initial-cluster, "{% for k in range(1, 4) %}etcd-{{ k }}=http://etcd-{{ k }}:2380{{ ',' if not loop.last else '' }}{% endfor %}",
+              --initial-cluster-state, new, --initial-cluster-token, reasonr-postgres]
+    volumes: ["etcd-{{ j }}:/etcd-data"]
+    healthcheck: {test: ["CMD", "etcdctl", "endpoint", "health"], interval: 2s, retries: 60}
+{% endfor %}
+{% for c in pg_clusters %}
+{% for i in range(1, n + 1) %}
+  pg{{ c.major }}-{{ i }}:
+    image: reasonr-postgres:{{ c.major }}
+    labels: {reasonr.image: "{{ c.image }}"}
+{% if not c.active %}
+    # The cluster before a major update, kept stopped for a rollback.
+    profiles: [previous]
+{% endif %}
+    restart: unless-stopped
+    extra_hosts: {{ reasonr_extra_hosts | default([]) | to_json }}
+    user: postgres
+    command: ["/opt/patroni/bin/patroni", "/etc/patroni.yml"]
+    environment:
+{{ backup_env() }}
+      PATRONICTL_CONFIG_FILE: /etc/patroni.yml
+    volumes: ["pg{{ c.major }}-data-{{ i }}:/var/lib/postgresql", "./patroni-{{ c.major }}-{{ i }}.yml:/etc/patroni.yml:ro", "./init:/init:ro"]
+    # No depends_on: Compose hashes such a service apart from its container's
+    # label, so it would look changed on every run; Patroni waits for etcd.
+    healthcheck: {test: ["CMD", "python3", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8008/health')"], interval: 2s, retries: 150}
+{% endfor %}
+{% endfor %}
+  proxy:
+    image: haproxy:{{ reasonr_proxy_version | default('3.2') }}
+    restart: unless-stopped
+    ports: ["5432:5432"]
+    volumes: ["./proxy:/usr/local/etc/haproxy:ro"]
+volumes:
+{% for j in range(1, 4) %}
+  etcd-{{ j }}: {}
+{% endfor %}
+{% for c in pg_clusters %}
+{% for i in range(1, n + 1) %}
+  pg{{ c.major }}-data-{{ i }}: {}
+{% endfor %}
+{% endfor %}
+{% else %}
   postgres:
     image: {{ ('reasonr-postgres:' if backed_up else 'postgres:') ~ reasonr_postgres.version }}
+{% if backed_up %}
+    labels: {reasonr.image: "{{ pg_image.stdout | default('') }}"}
+{% endif %}
     restart: unless-stopped
     extra_hosts: {{ reasonr_extra_hosts | default([]) | to_json }}
 {% if backed_up %}
@@ -16,13 +83,7 @@ services:
       POSTGRES_USER: reasonr
       POSTGRES_PASSWORD: "{{ reasonr_secrets['postgres-password'] }}"
       POSTGRES_DB: reasonr
-{% if backed_up %}
-      PGUSER: reasonr
-      AWS_ACCESS_KEY_ID: "{{ reasonr_secrets['s3-access-key'] }}"
-      AWS_SECRET_ACCESS_KEY: "{{ reasonr_secrets['s3-secret-key'] }}"
-      AWS_DEFAULT_REGION: us-east-1
-      S3_ENDPOINT: "http://{{ reasonr_connections['s3'] }}"
-{% endif %}
+{{ backup_env() }}
     ports: ["5432:5432"]
     # PostgreSQL 18+ keeps its data in a version subdirectory of one mount,
     # so pg_upgrade --link works across a major update.
@@ -30,3 +91,4 @@ services:
     healthcheck: {test: ["CMD", "pg_isready", "-U", "reasonr"], interval: 2s, retries: 60}
 volumes:
   data: {}
+{% endif %}

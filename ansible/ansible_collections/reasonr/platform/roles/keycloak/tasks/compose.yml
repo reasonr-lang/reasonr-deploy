@@ -29,9 +29,34 @@
   become: true
 
 - name: The keycloak up, healthy
+  when: reasonr_keycloak.instances | default(1) | int == 1
   community.docker.docker_compose_v2:
     project_src: /opt/reasonr/keycloak
     state: present
     wait: true
     wait_timeout: 300
   become: true
+
+- name: The keycloak in several instances
+  when: reasonr_keycloak.instances | default(1) | int > 1
+  block:
+    # An instance's readiness, on its management port: down as it stops
+    # (KC_SHUTDOWN_DELAY), so the proxy leaves it before it does.
+    - name: The proxy
+      ansible.builtin.include_tasks: "{{ role_path }}/../balancer/tasks/proxy.yml"
+      vars:
+        part: keycloak
+        proxy: {name: keycloak, mode: http, port: 8180, check: /health/ready, check_port: 9000, inter: 500ms, fall: 1, rise: 2, servers: "{{ range(1, reasonr_keycloak.instances + 1) | map('string') | map('regex_replace', '^', 'keycloak-') | list }}"}
+    # Each instance made or recreated at a time, healthy before the next:
+    # the first alone imports the realms.
+    - name: The proxy up, the instances no longer in the project removed
+      community.docker.docker_compose_v2:
+        project_src: /opt/reasonr/keycloak
+        services: [proxy]
+        state: present
+        remove_orphans: true
+      become: true
+    - name: The changed instances, one at a time
+      ansible.builtin.include_tasks: "{{ role_path }}/../balancer/tasks/instance.yml"
+      vars: {part: keycloak, service: "keycloak-{{ item }}"}
+      loop: "{{ range(1, reasonr_keycloak.instances + 1) | list }}"

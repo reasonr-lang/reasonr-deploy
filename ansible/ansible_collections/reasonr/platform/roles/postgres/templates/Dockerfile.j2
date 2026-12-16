@@ -2,6 +2,10 @@
 # PostgreSQL with Barman Cloud (plan 0042 §8): its WAL archived and its base
 # backups made to the environment's S3 in the format CloudNativePG keeps,
 # so one restore reads either; boto3 serves the backups' other scripts.
+# In several instances, Patroni too (compiler plan 0046).
 FROM postgres:{{ reasonr_postgres.version }}
-RUN apt-get update && apt-get install -y --no-install-recommends barman-cli-cloud && rm -rf /var/lib/apt/lists/*
+RUN apt-get update && apt-get install -y --no-install-recommends barman-cli-cloud python3-venv && rm -rf /var/lib/apt/lists/*
+{% if reasonr_postgres.instances | default(1) | int > 1 %}
+RUN python3 -m venv /opt/patroni && /opt/patroni/bin/pip install --no-cache-dir "patroni[etcd3,psycopg3]==4.1.6"
+{% endif %}
 COPY bucket.py upload.py /backup/

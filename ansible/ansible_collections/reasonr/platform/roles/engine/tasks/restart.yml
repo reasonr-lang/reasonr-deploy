@@ -1,0 +1,5 @@
+---
+- name: Restart a process, then wait until it is ready
+  ansible.builtin.include_tasks: restart-one.yml
+  loop: "{{ engine_processes }}"
+  loop_control: {loop_var: process}

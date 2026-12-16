@@ -8,3 +8,5 @@ engine:
 dependencies:
   postgres: {placement: systemd, version: "19", hosts: [db1, db2, db3]}
   keycloak: {placement: kubernetes, version: "26.5"}
+  # The WAL archive and the backups beside PostgreSQL
+  s3: {placement: systemd, version: "1.0.7", server: rustfs, hosts: [db1, db2, db3]}

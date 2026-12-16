@@ -21,30 +21,66 @@
     mode: "0640"
   become: true
 
+# The plan first (compiler plan 0046): a migration whose locks would make
+# writes wait on a table above the environment's limit stops the release.
+- name: The migration's plan within the limit
+  when: reasonr_engine.refuse_rows | default(0) | int > 0
+  ansible.builtin.command: >-
+    docker compose -f /opt/reasonr/engine/compose.yaml run --rm --no-deps
+    {{ (engine_processes | rejectattr("state") | first).name }}
+    migrate --plan --refuse-rows {{ reasonr_engine.refuse_rows }} --model /model --config /etc/reasonr/engine.yaml
+  changed_when: false
+  become: true
+
 - name: The migration first, once, before any process starts (plan 0042 §3.3)
   ansible.builtin.command: >-
     docker compose -f /opt/reasonr/engine/compose.yaml run --rm --no-deps
-    {{ 'engine-' + (reasonr_engine.roles | list | first | replace(',', '-')) }}
+    {{ (engine_processes | rejectattr("state") | first).name }}
     migrate --model /model --config /etc/reasonr/engine.yaml
   become: true
   # Its output is the same with or without a change; a drift check
   # (--check) skips it.
 
+# The role with state's instances running before: one first started (its
+# cluster forms of all of them) waits for none (compiler plan 0046).
+- name: The processes running before
+  ansible.builtin.command: docker compose -f /opt/reasonr/engine/compose.yaml ps --status running --services
+  register: engine_active
+  changed_when: false
+  failed_when: false
+  become: true
+
+- name: Those
+  ansible.builtin.set_fact:
+    engine_running: "{{ engine_active.stdout_lines | default([]) }}"
+
+# Up creates the processes new to the project and removes those it no
+# longer has; it recreates none: a changed process (its image, its
+# variables) is recreated below one at a time, each ready again before
+# the next (compiler plan 0046), not all at once.
 - name: The engine up
   community.docker.docker_compose_v2:
     project_src: /opt/reasonr/engine
     state: present
+    recreate: never
+    remove_orphans: true
     pull: missing   # the images loaded from files are there already
   become: true
+
+- name: The changed processes recreated one at a time
+  ansible.builtin.include_tasks: recreate-one.yml
+  loop: "{{ engine_processes }}"
+  loop_control: {loop_var: process}
 
 - name: Flush the restarts
   ansible.builtin.meta: flush_handlers
 
 - name: Ready (/readyz names what is missing)
   ansible.builtin.uri:
-    url: "http://{{ reasonr_address }}:8080/readyz"
+    url: "http://{{ reasonr_address }}:{{ (engine_processes | selectattr('api') | first).port }}/readyz"
     return_content: true
   register: ready
   until: ready.status == 200
   retries: 90
   delay: 2
+  when: engine_processes | selectattr('api') | list | length > 0

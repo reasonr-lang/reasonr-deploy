@@ -25,15 +25,16 @@
 
 - name: The way
   ansible.builtin.set_fact:
-    backup_systemd: "{{ reasonr_engine.mode == 'systemd' }}"
+    # PostgreSQL's way: beside Kubernetes the engine's is not the hosts'.
+    backup_systemd: "{{ reasonr_postgres.mode == 'systemd' }}"
     # The backups' Python with boto3: the image's in Compose, Barman
     # Cloud's virtual environment on Linux services.
     backup_python: >-
-      {{ '/opt/reasonr/barman/bin/python' if reasonr_engine.mode == 'systemd' else
+      {{ '/opt/reasonr/barman/bin/python' if reasonr_postgres.mode == 'systemd' else
          'docker run --rm --env-file /opt/reasonr/backup/s3.env -v /opt/reasonr/backup/out:/out '
          ~ (reasonr_extra_hosts | default([]) | map('regex_replace', '^', '--add-host ') | join(' '))
          ~ ' reasonr-postgres:' ~ reasonr_postgres.version ~ ' python3' }}
-    backup_scripts: "{{ '/opt/reasonr/backup' if reasonr_engine.mode == 'systemd' else '/backup' }}"
+    backup_scripts: "{{ '/opt/reasonr/backup' if reasonr_postgres.mode == 'systemd' else '/backup' }}"
 
 - name: Linux services, Barman Cloud's environment where PostgreSQL does not make it
   when: backup_systemd and 'reasonr_postgres' not in group_names

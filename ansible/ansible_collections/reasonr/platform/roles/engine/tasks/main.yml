@@ -1,3 +1,9 @@
 ---
+# The processes this host runs: a role with state places its instances on
+# its own hosts (compiler plan 0046).
+- name: This host's processes
+  ansible.builtin.set_fact:
+    engine_processes: "{{ reasonr_engine.processes | selectattr('hosts', 'contains', inventory_hostname) | list }}"
+
 - name: The engine by its mode
   ansible.builtin.include_tasks: "{{ reasonr_engine.mode | default('compose') }}.yml"

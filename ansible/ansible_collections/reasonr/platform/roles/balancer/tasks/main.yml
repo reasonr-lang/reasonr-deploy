@@ -1,0 +1,11 @@
+---
+# HAProxy before the engine's api role (compiler plan 0046): a request goes
+# to an instance whose /readyz answers, so that a rolling update takes one
+# instance out at a time and fails no request; keepalived keeps the
+# floating address on one of two hosts or more.
+- name: The balancer by its mode
+  ansible.builtin.include_tasks: "{{ reasonr_balancer.mode | default('compose') }}.yml"
+
+- name: Keepalived for the floating address
+  ansible.builtin.include_tasks: keepalived.yml
+  when: reasonr_balancer.address | default('') != '' and groups['reasonr_balancer'] | length > 1

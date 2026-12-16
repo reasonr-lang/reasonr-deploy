@@ -81,3 +81,89 @@ func TestEtcdHosts(t *testing.T) {
 		t.Errorf("etcdHosts = %v, want vm1 vm3 vm2", got)
 	}
 }
+
+// TestBalancer: with a balancer before the engine (compiler plan 0046) the
+// api role runs as instances on ports of their own, the balancer lists
+// them, the engine's name resolves to the balancer, and the balancer's
+// play comes before the engine's, which restarts one process at a time.
+func TestBalancer(t *testing.T) {
+	e, err := env.Load("../check/testdata/platform", "staging")
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.Engine.Roles = map[string]int{"api": 2, "timers,dispatch": 1}
+	e.Balancer = &env.Balancer{Placement: env.Compose, Hosts: e.Engine.Hosts, Version: "3.2"}
+	procs := Processes(e)
+	var names []string
+	for _, p := range procs {
+		names = append(names, p.Name+p.Listen)
+	}
+	if want := []string{"engine-api-1:18081", "engine-api-2:18082", "engine-timers-dispatch:8082"}; !slices.Equal(names, want) {
+		t.Fatalf("the processes %v, want %v", names, want)
+	}
+	out := t.TempDir()
+	if _, err := Ansible(e, out); err != nil {
+		t.Fatal(err)
+	}
+	vars, _ := os.ReadFile(filepath.Join(out, "group_vars/all.yml"))
+	for _, want := range []string{"reasonr_balancer:", "192.168.5.15:18081", "192.168.5.15:18082", "engine:192.168.5.15"} {
+		if !strings.Contains(string(vars), want) {
+			t.Errorf("no %q in the variables:\n%s", want, vars)
+		}
+	}
+	site, _ := os.ReadFile(filepath.Join(out, "site.yml"))
+	if b, en := strings.Index(string(site), "reasonr.platform.balancer"), strings.Index(string(site), "reasonr.platform.engine"); b < en {
+		t.Errorf("the balancer's play not after the engine's:\n%s", site)
+	}
+	if c, en := strings.Index(string(site), "every balancer reaches the engine"), strings.Index(string(site), "reasonr.platform.engine"); c < en {
+		t.Errorf("no check of every balancer after the engine:\n%s", site)
+	}
+	inv, _ := os.ReadFile(filepath.Join(out, "inventory.yml"))
+	if !strings.Contains(string(inv), "reasonr_balancer:") {
+		t.Errorf("no balancer group:\n%s", inv)
+	}
+}
+
+// TestBeside: PostgreSQL's major update on Linux services (compiler plan
+// 0046) — the new Patroni cluster of its own scope on its hosts, on the
+// old one's etcd; the engine's DSN naming the old members first; the
+// cutover's play after the engine's.
+func TestBeside(t *testing.T) {
+	e, err := env.Load("../check/testdata/platform", "staging")
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.Deploy = env.Systemd
+	for i, h := range []string{"db1", "db2", "db3", "db4"} {
+		e.Inventory.Hosts[h] = env.Host{Address: "10.0.0." + string(rune('1'+i))}
+	}
+	e.Dependencies = map[string]*env.Dependency{"postgres": {Placement: env.Systemd, Version: "19", Hosts: []string{"db3", "db4"},
+		Cluster: "postgres-19", From: &env.From{Version: "18", Hosts: []string{"db1", "db2"}}, Etcd: []string{"db1", "db2", "db3"}}}
+	out := t.TempDir()
+	if _, err := Ansible(e, out); err != nil {
+		t.Fatal(err)
+	}
+	read := func(f string) string {
+		data, err := os.ReadFile(filepath.Join(out, f))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(data)
+	}
+	for f, wants := range map[string][]string{
+		"inventory.yml": {"reasonr_postgres_from:\n            hosts:\n                db1: null\n                db2: null", "etcd_cluster:\n            hosts:\n                db1: null\n                db2: null\n                db3: null"},
+		"group_vars/all.yml": {"postgres: postgres-from-1:5432,postgres-from-2:5432,postgres-1:5432,postgres-2:5432", "patroni_cluster_name: reasonr-staging-postgres-19",
+			"dcs_exists: true", "host: 10.0.0.1", "scope: reasonr-staging", "postgres-from-2:10.0.0.2"},
+	} {
+		got := read(f)
+		for _, want := range wants {
+			if !strings.Contains(got, want) {
+				t.Errorf("no %q in %s:\n%s", want, f, got)
+			}
+		}
+	}
+	site := read("site.yml")
+	if i, j := strings.Index(site, "reasonr.platform.engine"), strings.Index(site, "beside_step: cutover"); j < 0 || j < i {
+		t.Errorf("the cutover not after the engine:\n%s", site)
+	}
+}

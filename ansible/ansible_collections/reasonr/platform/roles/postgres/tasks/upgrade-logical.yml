@@ -1,0 +1,60 @@
+---
+# A major update of several instances (compiler plan 0046, plan 0042's
+# D5): the next major's cluster beside the serving one, filled by logical
+# replication while the old one serves; then writes wait seconds while the
+# new one takes the old one's last change and the proxy turns to it. The
+# old cluster is kept, stopped, for a rollback until it is dropped
+# (reasonr_postgres_drop_previous).
+- name: The next major's cluster
+  ansible.builtin.include_tasks: cluster.yml
+  vars: {m: "{{ pg_want }}"}
+
+- name: Its script
+  ansible.builtin.copy:
+    src: upgrade-logical.sh
+    dest: /opt/reasonr/postgres/upgrade-logical.sh
+    mode: "0755"
+  become: true
+
+- name: Filled by logical replication, in step with the serving one
+  ansible.builtin.command: >-
+    /opt/reasonr/postgres/upgrade-logical.sh sync {{ pg_serving }} {{ pg_want }} {{ reasonr_postgres.instances }} {{ pg_databases | join(' ') }}
+  environment: {PGPASS: "{{ reasonr_secrets['postgres-password'] }}"}
+  vars: {pg_databases: "{{ ['reasonr'] + (reasonr_postgres.databases | default(['audit', 'keycloak'])) }}"}
+  no_log: "{{ not (reasonr_debug | default(false)) }}"
+  become: true
+
+- name: The old one read-only, the new one at its last change
+  ansible.builtin.command: >-
+    /opt/reasonr/postgres/upgrade-logical.sh cutover {{ pg_serving }} {{ pg_want }} {{ reasonr_postgres.instances }} {{ pg_databases | join(' ') }}
+  environment: {PGPASS: "{{ reasonr_secrets['postgres-password'] }}"}
+  vars: {pg_databases: "{{ ['reasonr'] + (reasonr_postgres.databases | default(['audit', 'keycloak'])) }}"}
+  no_log: "{{ not (reasonr_debug | default(false)) }}"
+  become: true
+
+- name: The proxy turned to the new one
+  ansible.builtin.include_tasks: "{{ role_path }}/../balancer/tasks/proxy.yml"
+  vars:
+    part: postgres
+    proxy: {name: postgres, mode: tcp, port: 5432, check: /primary, check_port: 8008, inter: 500ms, fall: 1, rise: 1, servers: "{{ range(1, reasonr_postgres.instances + 1) | map('string') | map('regex_replace', '^', 'pg' ~ pg_want ~ '-') | list }}"}
+
+- name: The old one's sessions closed, the subscriptions dropped
+  ansible.builtin.command: >-
+    /opt/reasonr/postgres/upgrade-logical.sh finish {{ pg_serving }} {{ pg_want }} {{ reasonr_postgres.instances }} {{ pg_databases | join(' ') }}
+  environment: {PGPASS: "{{ reasonr_secrets['postgres-password'] }}"}
+  vars: {pg_databases: "{{ ['reasonr'] + (reasonr_postgres.databases | default(['audit', 'keycloak'])) }}"}
+  no_log: "{{ not (reasonr_debug | default(false)) }}"
+  become: true
+
+- name: The old one kept for a rollback
+  ansible.builtin.copy:
+    dest: /opt/reasonr/postgres/previous
+    content: "{{ pg_serving }}\n"
+    mode: "0644"
+  become: true
+
+- name: Stopped, out of the project's running parts
+  ansible.builtin.shell: |
+    f=/opt/reasonr/postgres/compose.yaml
+    docker compose -f $f stop {% for i in range(1, reasonr_postgres.instances + 1) %}pg{{ pg_serving }}-{{ i }} {% endfor %}
+  become: true

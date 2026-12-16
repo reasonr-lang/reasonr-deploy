@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 
@@ -44,8 +45,49 @@ type Environment struct {
 	Tenants     []string               `yaml:"tenants"`
 	// Backup is the targets of plan 0042 §8.
 	Backup Backup `yaml:"backup"`
+	// Balancer is the balancer before the engine's api role on hosts;
+	// nil — none, the api role on one instance per host at the
+	// configuration's address.
+	Balancer *Balancer `yaml:"balancer"`
 
 	Inventory *Inventory `yaml:"-"`
+}
+
+// Balancer is HAProxy before the engine's api role on hosts (compiler
+// plan 0046): it sends a request to an instance whose /readyz answers, so
+// that a rolling update takes one instance out at a time without a failed
+// request; over two hosts or more keepalived keeps its floating address on
+// one of them.
+type Balancer struct {
+	Placement string   `yaml:"placement"`
+	Hosts     []string `yaml:"hosts"`
+	Version   string   `yaml:"version"`
+	// Address is the floating address; one host — none, the host's own.
+	Address string `yaml:"address"`
+}
+
+// APIPorts are the ports of a host's instances of an api role behind the
+// balancer: 18081 and on.
+func APIPorts(count int) []int {
+	ports := make([]int, count)
+	for i := range ports {
+		ports[i] = 18081 + i
+	}
+	return ports
+}
+
+// Serves reports whether a role (its names joined by commas, or "" — all)
+// serves the API.
+func Serves(role string) bool {
+	if role == "" || role == "all" {
+		return true
+	}
+	for _, r := range strings.Split(role, ",") {
+		if r == "api" {
+			return true
+		}
+	}
+	return false
 }
 
 // Artifact is the release built once: the image and the archive by hash.
@@ -57,7 +99,7 @@ type Artifact struct {
 	// entry point); /reasonrd by default.
 	Entrypoint string `yaml:"entrypoint"`
 	// Model is the model's sources the engine compiles at start, until it
-	// starts from a built program (roadmap item 33.1); relative to the
+	// starts from a built program (roadmap item 34.1); relative to the
 	// platform.
 	Model string `yaml:"model"`
 	// Files are images saved by docker save, loaded on the hosts where no
@@ -69,8 +111,10 @@ type Artifact struct {
 // Engine is how the engine runs.
 type Engine struct {
 	// Roles are the processes by their roles ("api", "timers,dispatch")
-	// and how many of each.
+	// and how many of each; 0 takes away a role the defaults give.
 	Roles map[string]int `yaml:"roles"`
+	// Migration is what a release's migration may do; nil — anything.
+	Migration *Migration `yaml:"migration"`
 	// Config is the engine's configuration, relative to the environment.
 	Config string `yaml:"config"`
 	// Hosts are the hosts it runs on (compose, systemd).
@@ -78,6 +122,44 @@ type Engine struct {
 	// Env are the variables the configuration reads (dsn_env, token_env,
 	// key_env…): text with ${connections.<part>} and ${secrets.<name>}.
 	Env map[string]string `yaml:"env"`
+	// State are the roles with state (compiler plan 0046), a kind's own:
+	// each instance keeps a directory that outlives it and knows the
+	// others, and an update takes one instance at a time, each ready
+	// (caught up) before the next. Every engine process is given
+	// REASONR_ROLE (its role) and REASONR_MEMBERS (the instances of the
+	// role with state, "1=host,2=host,…"); an instance REASONR_MEMBER (its
+	// number, from 1) and REASONR_STATE (its directory).
+	State map[string]*StateRole `yaml:"state"`
+	// After are reasonrd commands run once after a rollout, in order: a
+	// kind's own step (an engine that changes its program in place).
+	After [][]string `yaml:"after"`
+}
+
+// StateRole is a role with state.
+type StateRole struct {
+	// Ports are the ports its instances reach each other at.
+	Ports []int `yaml:"ports"`
+	// Volume is an instance's claim in Kubernetes: 1Gi by default.
+	Volume string `yaml:"volume"`
+	// Hosts are its hosts on Linux services: an instance on each, numbered
+	// in this order; in Compose and Kubernetes engine.roles counts them.
+	Hosts []string `yaml:"hosts"`
+}
+
+// StateRoleName is the role with state; "" — none.
+func (e *Environment) StateRoleName() string {
+	for r := range e.Engine.State {
+		return r
+	}
+	return ""
+}
+
+// Migration limits a release's migration (compiler plan 0046).
+type Migration struct {
+	// RefuseRows refuses, before it runs, a migration whose locks make
+	// writes wait until it commits on a table of more rows (reasonrd
+	// migrate --plan --refuse-rows): such a change is split over releases.
+	RefuseRows int64 `yaml:"refuseRows"`
 }
 
 // Dependency is a part the engine needs and where it is placed.
@@ -92,7 +174,40 @@ type Dependency struct {
 	// Realms are Keycloak's realms made from the model (reasonr-auth
 	// realm), relative to the platform.
 	Realms []string `yaml:"realms"`
+	// Instances are its instances in Compose (on its host) or Kubernetes
+	// (compiler plan 0046): 0 or 1 — one, updated with a stop; several — no
+	// single point of failure, updated one instance at a time (Compose: a
+	// proxy in its project, PostgreSQL by Patroni with its etcd;
+	// Kubernetes: CloudNativePG's switchover, StatefulSets; Vault: raft).
+	Instances int `yaml:"instances"`
+	// Cluster names PostgreSQL's cluster in Kubernetes or on Linux
+	// services (Patroni's scope); "" — postgres.
+	Cluster string `yaml:"cluster"`
+	// From is the cluster a major update of PostgreSQL in Kubernetes or on
+	// Linux services comes from (compiler plan 0046): it serves while this
+	// one, of the new version, is filled beside it by logical replication;
+	// then the engine's connection turns to this one. Removed, the old
+	// cluster is deleted (Kubernetes) or left to its hosts (Linux
+	// services); kept, it stays for a rollback.
+	From *From `yaml:"from"`
+	// Etcd are the hosts of Patroni's etcd on Linux services; by default
+	// PostgreSQL's hosts, then others up to three. A major update's new
+	// cluster takes the old one's: named here, they stay when from goes.
+	Etcd []string `yaml:"etcd"`
 }
+
+// From is the serving cluster of a major update.
+type From struct {
+	Cluster string `yaml:"cluster"`
+	Version string `yaml:"version"`
+	// Hosts are its hosts on Linux services, none of this cluster's: a
+	// host runs one Patroni.
+	Hosts []string `yaml:"hosts"`
+}
+
+// MinInstances are the fewest instances of a dependency in several: a
+// quorum of three where its store needs one.
+var MinInstances = map[string]int{"postgres": 2, "keycloak": 2, "vault": 3, "s3": 3}
 
 // Service is a process of the product's own: placed with the engine.
 type Service struct {
@@ -183,6 +298,13 @@ func Load(root, name string) (*Environment, error) {
 	}
 	if e.Engine.Config == "" {
 		e.Engine.Config = "engine.yaml"
+	}
+	// A role at 0 is not run: an environment takes away one of the
+	// defaults' (an engine kind without it).
+	for r, n := range e.Engine.Roles {
+		if n == 0 {
+			delete(e.Engine.Roles, r)
+		}
 	}
 	if len(e.Engine.Roles) == 0 {
 		e.Engine.Roles = map[string]int{"": 1}
@@ -295,4 +417,23 @@ func (e *Environment) Path(p string) string {
 	}
 	abs, _ := filepath.Abs(filepath.Join(e.Root, p))
 	return abs
+}
+
+// EtcdHosts are Patroni's consensus: the cluster's hosts, and while they
+// are fewer than three, the other Linux services' hosts up to three, so a
+// two-member cluster keeps its quorum when one host goes.
+func EtcdHosts(e *Environment, pg []string) []string {
+	hosts := append([]string(nil), pg...)
+	for _, name := range e.Names() {
+		d := e.Dependencies[name]
+		if d.Placement != Systemd {
+			continue
+		}
+		for _, h := range d.Hosts {
+			if len(hosts) < 3 && !slices.Contains(hosts, h) {
+				hosts = append(hosts, h)
+			}
+		}
+	}
+	return hosts
 }

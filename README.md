@@ -37,6 +37,15 @@ connections:
 
 `reasonr-deploy check` refuses a description that deploys a dependency the engine does not use or misses one it does, uses an adapter the manifest does not link, places a dependency where the engine's way cannot reach it (plan 0042 §4), names a host the inventory lacks, spreads a PostgreSQL cluster of Linux services over distributions (its replicas are physical copies), leaves a variable the engine reads unset, or names a secret `secrets.yaml` does not; it warns of a version outside the release's support matrix.
 
+**A role with state** (compiler plan 0046): an engine kind may run a role whose processes keep state, `engine.state` names it with the ports its instances reach each other at. Each instance keeps a directory that outlives it — a StatefulSet's claim in Kubernetes (`volume`, 1Gi by default), a volume in Compose, a `StateDirectory` on Linux services (an instance on each of its `hosts`) — and is updated one at a time, each ready (caught up with the others) before the next; at the first start the instances start together and wait for none. Every engine process is given `REASONR_ROLE` (its role) and `REASONR_MEMBERS` (the instances, `1=host,2=host,…`), an instance `REASONR_MEMBER` and `REASONR_STATE`. `engine.after` are `reasonrd` commands run once after the rollout, in order — a kind's own step (a hook after Argo CD's sync, a play after the engine's):
+
+```yaml
+engine:
+  roles: {api: 2, node: 3}
+  state: {node: {ports: [7100, 7200], volume: 2Gi}}
+  after: [[cluster, upgrade]]       # each with --config and --model
+```
+
 In the Compose way every container resolves the dependencies by their names (`postgres`, `vault`, `keycloak`, `s3`) and the environment's domains through `extra_hosts`, so an environment's `engine.yaml` names them the same on any host.
 
 ## Applying
@@ -58,7 +67,7 @@ reasonr-deploy secrets --kubernetes staging-k8s | kubectl apply -f -
 kubectl apply -f <gitops>/staging-k8s/argocd/root.yaml
 ```
 
-`argocd/root.yaml` is the Application Argo CD starts from: it syncs `apps/`, an Application per operator — CloudNativePG, the Keycloak operator, Vault's chart — before the environment's, `env/`: a PostgreSQL cluster (with the audit's and Keycloak's databases), RustFS, Keycloak with the realms made from the model, the engine's configuration, its migration as a hook before the rollout and a Deployment per role, rolled one at a time. Each part keeps the name the engine's configuration reaches it by (`postgres:5432`, `vault:8200`…), as in the other ways. The secrets never enter the repository: the manifests name the Secret `reasonr-secrets`, which `secrets --kubernetes` makes from the references.
+`argocd/root.yaml` is the Application Argo CD starts from: it syncs `apps/`, an Application per operator — CloudNativePG with its Barman Cloud plugin and cert-manager (the plugin's certificates), the Keycloak operator, Vault's chart — before the environment's, `env/`: a PostgreSQL cluster (with the audit's and Keycloak's databases), RustFS, Keycloak with the realms made from the model, the engine's configuration, its migration as a hook before the rollout and a Deployment per role, rolled one at a time. Each part keeps the name the engine's configuration reaches it by (`postgres:5432`, `vault:8200`…), as in the other ways. A PostgreSQL cluster of several instances is reached by `${connections.postgres}` as `postgres-members:5432`, every instance's address, as a Patroni cluster on Linux services by every member: the engine's DSN takes `target_session_attrs=read-write` (`check` says so) and finds the primary as soon as it is promoted, not when the operator moves its Service's label, up to 3.5 s later. The secrets never enter the repository: the manifests name the Secret `reasonr-secrets`, which `secrets --kubernetes` makes from the references.
 
 ## The pipelines
 
@@ -75,14 +84,14 @@ A release of the model thus reaches staging with no step by hand: its tag opens 
 
 ## Backups and restores
 
-Where an environment has its S3, its backups go to the bucket `backups` there, versioned and locked for 30 days (a stolen credential cannot delete one): PostgreSQL's WAL as it fills and a daily base backup by Barman Cloud (CloudNativePG's in Kubernetes, a container with Barman Cloud in Compose: one format), so any point of the last 30 days; Vault's daily raft snapshot; every tenant's daily `reasonrd export`, kept a year. In Kubernetes Vault keeps its data in raft, kept initialised, unsealed and set up by its keeper; its unseal key and root token are in the Secret `vault-keys`, to copy offline.
+Where an environment has its S3, its backups go to the bucket `backups` there, versioned and locked for 30 days (a stolen credential cannot delete one): PostgreSQL's WAL as it fills and a daily base backup by Barman Cloud (CloudNativePG's Barman Cloud plugin in Kubernetes, a container with Barman Cloud in Compose: one format), so any point of the last 30 days; Vault's daily raft snapshot; every tenant's daily `reasonrd export`, kept a year. CloudNativePG 1.32 removes its own Barman Cloud, and its plugin archives and backs up instead. A cluster the operator archived for itself (a release before 0.7.8) takes the plugin in one sync: a hook first attaches the plugin without its archive and waits for its sidecar on every instance, rolled out with a switchover, then the sync gives the plugin the archive, which changes no pod. Given the archive at once, the operator would recreate the primary in place, without its sidecar, and writes would stop for seconds. In Kubernetes Vault keeps its data in raft, kept initialised, unsealed and set up by its keeper; its unseal key and root token are in the Secret `vault-keys`, to copy offline.
 
 ```sh
 reasonr-deploy restore [--to 2026-12-14T10:00:00Z] [--into restore] staging   # beside it: <env>-<into>
 reasonr-deploy drill [--to …] staging                                          # restored, checked, timed, deleted
 ```
 
-The restore keeps three rules (plan 0042 §8): every store to one point — the plan refuses a store the environment's PostgreSQL does not hold; the forget journal replayed from the environment's own, at its latest point, before the engine takes traffic (held at no replicas until the replay and every tenant's `reasonrd verify` ran); no point older than the backups' 30 days. In Kubernetes it renders the environment with the backups as its source into the GitOps repository (`GITOPS_URL`) at `restores/<into>`, and Vault comes from its newest snapshot with the keys it was made with; in Compose the collection's role `restore` makes a Compose project beside the environment. The drill also runs `CHECK` against the restored environment (the smoke and acceptance tests, a forgotten subject checked forgotten) and prints its time to recover (`RTO=`); a scheduled pipeline runs it monthly.
+The restore keeps three rules (plan 0042 §8): every store to one point — the plan refuses a store the environment's PostgreSQL does not hold; the forget journal replayed from the environment's own, at its latest point, before the engine takes traffic (held at no replicas until the replay and every tenant's `reasonrd verify` ran); no point older than the backups' 30 days. In Kubernetes it renders the environment with the backups as its source into the GitOps repository (`GITOPS_URL`) at `restores/<into>`, and Vault comes from its newest snapshot with the keys it was made with; in Compose the collection's role `restore` makes a Compose project beside the environment. The drill also runs `CHECK` against the restored environment (the smoke and acceptance tests, a forgotten subject checked forgotten) and prints its time to recover (`RTO=`); in Kubernetes, with `PROBE_PASSWORD`, it then updates the restored environment under the platform's probe (`deploy/probe.yaml`): its PostgreSQL's primary switched over and its engine rolled, a failed action failing the drill (compiler plan 0046; the probe runs in a pod there, `REASONR_DEPLOY_PROBE_BIN` naming a build for the cluster's platform when the tool's own is not). A scheduled pipeline runs it monthly.
 
 ## Updating the framework
 

@@ -1,0 +1,53 @@
+---
+- name: The balancer's directory
+  ansible.builtin.file:
+    path: /opt/reasonr/balancer
+    state: directory
+    mode: "0750"
+  become: true
+
+# A directory, not the file, mounted: a file written again is a new one,
+# which a mount of the old file never shows.
+- name: HAProxy's configuration directory
+  ansible.builtin.file:
+    path: /opt/reasonr/balancer/conf
+    state: directory
+    mode: "0755"
+  become: true
+
+- name: HAProxy's configuration
+  ansible.builtin.template:
+    src: haproxy.cfg.j2
+    dest: /opt/reasonr/balancer/conf/haproxy.cfg
+    mode: "0644"
+  become: true
+  register: balancer_config
+
+- name: The balancer's Compose project
+  ansible.builtin.copy:
+    dest: /opt/reasonr/balancer/compose.yaml
+    content: |
+      # Managed by the collection reasonr.platform: do not edit.
+      name: reasonr-balancer
+      services:
+        haproxy:
+          image: haproxy:{{ reasonr_balancer.version }}
+          restart: unless-stopped
+          network_mode: host
+          volumes: ["/opt/reasonr/balancer/conf:/usr/local/etc/haproxy:ro"]
+    mode: "0644"
+  become: true
+
+- name: The balancer up
+  community.docker.docker_compose_v2:
+    project_src: /opt/reasonr/balancer
+    state: present
+    wait: true   # HAProxy that cannot bind its port exits: a failure here
+    wait_timeout: 60
+  become: true
+
+# HAProxy reloads its configuration without dropping a connection.
+- name: The new configuration taken
+  ansible.builtin.command: docker compose -f /opt/reasonr/balancer/compose.yaml kill -s HUP haproxy
+  become: true
+  when: balancer_config.changed

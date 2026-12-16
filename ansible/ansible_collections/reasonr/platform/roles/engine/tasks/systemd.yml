@@ -83,13 +83,27 @@
   become: true
   notify: Restart the engine
 
-- name: The units, a role each
+- name: The role with state's instances running before (one first started waits for none)
+  ansible.builtin.shell: |
+    {% for p in engine_processes | selectattr('state') %}
+    systemctl is-active -q reasonr-{{ p.name }} && echo {{ p.name }}
+    {% endfor %}
+    true
+  register: engine_active
+  changed_when: false
+  become: true
+
+- name: Those
+  ansible.builtin.set_fact:
+    engine_running: "{{ engine_active.stdout_lines }}"
+
+- name: The units, a process each
   ansible.builtin.copy:
-    dest: "/etc/systemd/system/reasonr-engine-{{ item.key | replace(',', '-') }}.service"
+    dest: "/etc/systemd/system/reasonr-{{ item.name }}.service"
     content: |
       # Managed by the collection reasonr.platform: do not edit.
       [Unit]
-      Description=ReasonR's engine: {{ item.key }}
+      Description=ReasonR's engine: {{ item.name }}
       After=network-online.target
       Wants=network-online.target
 
@@ -98,16 +112,35 @@
       RootDirectory=/opt/reasonr/engine/root
       BindReadOnlyPaths=/opt/reasonr/engine/engine.yaml:/etc/reasonr/engine.yaml /opt/reasonr/engine/model:/model /opt/reasonr/engine/modules:/modules /etc/hosts /etc/resolv.conf
       EnvironmentFile=/opt/reasonr/engine/env
-      ExecStart={{ reasonr_artifact.entrypoint }} serve --model /model --config /etc/reasonr/engine.yaml{{ '' if item.key == 'all' else ' --roles ' ~ item.key }}{{ '' if item.key == 'all' or 'api' in item.key.split(',') else ' --listen :' ~ (8081 + loop_index) }}
+      {% for k, v in (item.env | default({}, true)).items() %}
+      Environment="{{ k }}={{ v }}"
+      {% endfor %}
+      {% if item.state %}
+      # An instance of the role with state: its directory outlives it
+      # (compiler plan 0046).
+      StateDirectory=reasonr-{{ item.name }}
+      {% endif %}
+      ExecStart={{ reasonr_artifact.entrypoint }} serve --model /model --config /etc/reasonr/engine.yaml{{ '' if item.roles == 'all' else ' --roles ' ~ item.roles }}{{ ' --listen ' ~ item.listen if item.listen else '' }}
       Restart=on-failure
 
       [Install]
       WantedBy=multi-user.target
     mode: "0644"
-  loop: "{{ reasonr_engine.roles | dict2items }}"
-  loop_control: {index_var: loop_index}
+  loop: "{{ engine_processes }}"
   become: true
   notify: Restart the engine
+
+# The plan first (compiler plan 0046): a migration whose locks would make
+# writes wait on a table above the environment's limit stops the release.
+- name: The migration's plan within the limit
+  when: reasonr_engine.refuse_rows | default(0) | int > 0
+  ansible.builtin.command: >-
+    systemd-run --wait --pipe --collect -p DynamicUser=true -p RootDirectory=/opt/reasonr/engine/root
+    -p "BindReadOnlyPaths=/opt/reasonr/engine/engine.yaml:/etc/reasonr/engine.yaml /opt/reasonr/engine/model:/model /opt/reasonr/engine/modules:/modules /etc/hosts /etc/resolv.conf"
+    -p EnvironmentFile=/opt/reasonr/engine/env
+    {{ reasonr_artifact.entrypoint }} migrate --plan --refuse-rows {{ reasonr_engine.refuse_rows }} --model /model --config /etc/reasonr/engine.yaml
+  changed_when: false
+  become: true
 
 - name: The migration first, once, before any process starts (plan 0042 §3.3)
   ansible.builtin.command: >-
@@ -118,13 +151,33 @@
   run_once: true
   become: true
 
+# A process the description no longer has (a role taken away, an engine
+# kind without it): its unit stopped and removed, as Compose removes its
+# orphans.
+- name: The units of processes no longer described
+  ansible.builtin.shell: |
+    keep=" {% for p in engine_processes %}reasonr-{{ p.name }}.service {% endfor %}"
+    for f in /etc/systemd/system/reasonr-engine-*.service; do
+      [ -e "$f" ] || continue
+      u=$(basename "$f")
+      case "$keep" in *" $u "*) continue ;; esac
+      systemctl disable --now "$u" >/dev/null 2>&1 || true
+      rm -f "$f"
+      echo "removed $u"
+    done
+    systemctl reset-failed 'reasonr-engine-*' >/dev/null 2>&1 || true
+    systemctl daemon-reload
+  register: engine_removed
+  changed_when: "'removed' in engine_removed.stdout"
+  become: true
+
 - name: Running
   ansible.builtin.systemd_service:
-    name: "reasonr-engine-{{ item.key | replace(',', '-') }}"
+    name: "reasonr-{{ item.name }}"
     enabled: true
     state: started
     daemon_reload: true
-  loop: "{{ reasonr_engine.roles | dict2items }}"
+  loop: "{{ engine_processes }}"
   become: true
 
 - name: Flush the restarts
@@ -132,9 +185,10 @@
 
 - name: Ready (/readyz names what is missing)
   ansible.builtin.uri:
-    url: "http://{{ reasonr_address }}:8080/readyz"
+    url: "http://{{ reasonr_address }}:{{ (engine_processes | selectattr('api') | first).port }}/readyz"
     return_content: true
   register: ready
   until: ready.status == 200
   retries: 90
   delay: 2
+  when: engine_processes | selectattr('api') | list | length > 0

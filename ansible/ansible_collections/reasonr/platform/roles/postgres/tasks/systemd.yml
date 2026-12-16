@@ -54,3 +54,10 @@
     mode: "0600"
   become: true
   when: reasonr_s3 is defined
+
+# A major update beside the serving cluster (compiler plan 0046): filled
+# now, turned to once the engine names both clusters (the play after it).
+- name: The cluster beside filled
+  ansible.builtin.include_tasks: beside.yml
+  vars: {beside_step: sync}
+  when: reasonr_postgres.from is defined

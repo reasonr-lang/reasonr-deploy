@@ -1,0 +1,30 @@
+---
+- name: HAProxy from the distribution
+  ansible.builtin.package:
+    name: haproxy
+    state: present
+  become: true
+
+# SELinux (Rocky Linux, RHEL) lets HAProxy connect to its known ports
+# only: the engine's instances are on 18081 and on.
+- name: SELinux lets HAProxy reach the engine
+  when: ansible_selinux.status | default('disabled') == 'enabled'
+  ansible.builtin.command: setsebool -P haproxy_connect_any 1
+  changed_when: false
+  become: true
+
+- name: HAProxy's configuration
+  ansible.builtin.template:
+    src: haproxy.cfg.j2
+    dest: /etc/haproxy/haproxy.cfg
+    mode: "0644"
+    validate: haproxy -c -f %s
+  become: true
+  notify: Reload the balancer
+
+- name: HAProxy running
+  ansible.builtin.systemd_service:
+    name: haproxy
+    enabled: true
+    state: started
+  become: true

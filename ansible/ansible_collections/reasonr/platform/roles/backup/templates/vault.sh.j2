@@ -3,7 +3,10 @@
 # Vault's raft snapshot to the bucket.
 set -eu
 f=/opt/reasonr/backup/out/vault-$(date -u +%Y-%m-%dT%H%M%SZ).snap
-curl -fsS -H "X-Vault-Token: $(cat /opt/reasonr/vault/snapshot-token)" http://127.0.0.1:8200/v1/sys/storage/raft/snapshot -o "$f"
+# A standby redirects to the active node, whose snapshot it is; one
+# that is not a whole archive is not uploaded.
+curl -fsSL -H "X-Vault-Token: $(cat /opt/reasonr/vault/snapshot-token)" http://127.0.0.1:8200/v1/sys/storage/raft/snapshot -o "$f"
+gzip -t "$f" || { rm -f "$f"; echo "vault: the snapshot is not a whole archive" >&2; exit 1; }
 set -a; . /opt/reasonr/backup/s3.env; set +a
 {% if backup_systemd %}
 {{ backup_python }} {{ backup_scripts }}/upload.py vault "$f"
