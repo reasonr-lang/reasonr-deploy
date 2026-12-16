@@ -61,6 +61,14 @@
   run_once: true
   check_mode: false
 
+# On Linux services a standby answers the writes below with a redirect to
+# the active node, which is another host after a restart: they go there.
+- name: The writes at the active node
+  ansible.builtin.set_fact:
+    vault_api: "{{ vault_leader.json.leader_address }}"
+  run_once: true
+  when: (reasonr_vault.mode | default('compose')) == 'systemd' and vault_leader.json.leader_address | default('') != ''
+
 - name: The transit engine
   run_once: true
   ansible.builtin.uri:

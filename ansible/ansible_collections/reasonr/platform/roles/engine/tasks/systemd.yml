@@ -151,6 +151,26 @@
   run_once: true
   become: true
 
+# A process the description no longer has (a role taken away, an engine
+# kind without it): its unit stopped and removed, as Compose removes its
+# orphans.
+- name: The units of processes no longer described
+  ansible.builtin.shell: |
+    keep=" {% for p in engine_processes %}reasonr-{{ p.name }}.service {% endfor %}"
+    for f in /etc/systemd/system/reasonr-engine-*.service; do
+      [ -e "$f" ] || continue
+      u=$(basename "$f")
+      case "$keep" in *" $u "*) continue ;; esac
+      systemctl disable --now "$u" >/dev/null 2>&1 || true
+      rm -f "$f"
+      echo "removed $u"
+    done
+    systemctl reset-failed 'reasonr-engine-*' >/dev/null 2>&1 || true
+    systemctl daemon-reload
+  register: engine_removed
+  changed_when: "'removed' in engine_removed.stdout"
+  become: true
+
 - name: Running
   ansible.builtin.systemd_service:
     name: "reasonr-{{ item.name }}"
