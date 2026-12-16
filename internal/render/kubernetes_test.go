@@ -51,15 +51,13 @@ func TestKubernetes(t *testing.T) {
 	has("PostgreSQL", read("env/10-postgres.yaml"), "kind: Cluster", "postgresql:19-system-trixie", "name: postgres-reasonr", "cnpg.io/instanceRole: primary",
 		"kind: ObjectStore", "destinationPath: s3://backups/postgres", "retentionPolicy: 30d", "initdb:",
 		"name: barman-cloud.cloudnative-pg.io", "barmanObjectName: backups", "serverName: pg19")
-	// The plugin attached, its sidecar rolled out, while the operator
-	// archives: the next release gives the plugin the archive.
-	if pg := read("env/10-postgres.yaml"); !strings.Contains(pg, "maxParallel: 8") {
-		t.Error("the WAL restored one file at a time")
+	// The plugin archives; a cluster the operator archived for itself takes
+	// its sidecar first, in a hook before the cluster.
+	if pg := read("env/10-postgres.yaml"); !strings.Contains(pg, "isWALArchiver: true") || strings.Contains(pg, "barmanObjectStore") ||
+		!strings.Contains(pg, "argocd.argoproj.io/hook: Sync") || !strings.Contains(pg, "value: postgres=19") || !strings.Contains(pg, "takes the Barman Cloud plugin's sidecar") {
+		t.Errorf("the plugin's archive and the hook before it:\n%s", pg)
 	}
-	if pg := read("env/10-postgres.yaml"); !strings.Contains(pg, "barmanObjectStore:") || strings.Contains(pg, "isWALArchiver") {
-		t.Errorf("the plugin archives before its sidecar is on every instance:\n%s", pg)
-	}
-	has("the backups", read("env/50-backups.yaml"), "name: backups-bucket", "--object-lock-enabled-for-bucket", "kind: ScheduledBackup", "method: barmanObjectStore",
+	has("the backups", read("env/50-backups.yaml"), "name: backups-bucket", "--object-lock-enabled-for-bucket", "kind: ScheduledBackup", "method: plugin",
 		"name: vault-snapshot", "name: logical-export", "- export", "- --tenant", "- default", "logical/$t/$d.ndjson")
 	has("RustFS", read("env/20-s3.yaml"), "rustfs/rustfs:1.0.7", "key: s3-secret-key")
 	// The S3's name resolves before the backups' bucket is made (wave -1).
@@ -145,29 +143,6 @@ func TestKubernetesPreview(t *testing.T) {
 	}
 	if kc, err := os.ReadFile(filepath.Join(out, "env/30-keycloak.yaml")); err != nil || !strings.Contains(string(kc), "externalName: keycloak.reasonr-staging-k8s.svc.cluster.local") {
 		t.Errorf("the preview's Keycloak: %v\n%s", err, kc)
-	}
-}
-
-// TestPluginArchives: the release after the plugin's sidecar gives it the
-// WAL archive and the backups; the operator's own are gone (1.32).
-func TestPluginArchives(t *testing.T) {
-	defer func(v bool) { pluginArchives = v }(pluginArchives)
-	pluginArchives = true
-	e, err := env.Load("../check/testdata/platform", "staging-k8s")
-	if err != nil {
-		t.Fatal(err)
-	}
-	out := t.TempDir()
-	if _, err := Kubernetes(e, out, GitOps{Repo: "https://git.example.com/acme/gitops", Path: "staging"}); err != nil {
-		t.Fatal(err)
-	}
-	pg, _ := os.ReadFile(filepath.Join(out, "env/10-postgres.yaml"))
-	backups, _ := os.ReadFile(filepath.Join(out, "env/50-backups.yaml"))
-	if !strings.Contains(string(pg), "isWALArchiver: true") || strings.Contains(string(pg), "barmanObjectStore") || !strings.Contains(string(pg), "19-system-trixie") {
-		t.Errorf("the plugin does not archive:\n%s", pg)
-	}
-	if !strings.Contains(string(backups), "method: plugin") {
-		t.Errorf("the scheduled backup is not the plugin's:\n%s", backups)
 	}
 }
 

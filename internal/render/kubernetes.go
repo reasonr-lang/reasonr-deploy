@@ -286,6 +286,13 @@ func Kubernetes(e *env.Environment, out string, g GitOps) ([]string, error) {
 			}
 			upgrade = append(upgrade, pgUpgradeJob(meta, f.Cluster, name)...)
 		}
+		if backedUp {
+			clusters := map[string]string{name: d.Version}
+			if f := d.From; f != nil {
+				clusters[f.Cluster] = f.Version
+			}
+			stores = append(stores, pgArchiveHook(meta, clusters)...)
+		}
 		docs := append(stores,
 			map[string]any{"apiVersion": "postgresql.cnpg.io/v1", "kind": "Cluster", "metadata": meta(name, 0), "spec": spec},
 			// The engine's configuration reaches it as postgres:5432, as in
@@ -807,9 +814,9 @@ func cnpgSpec(version string, n int) map[string]any {
 // cnpgImage is CloudNativePG's image of the major version (from 19 only
 // the suffixed tags): the system one, on Debian trixie, has Barman Cloud,
 // which the operator's own archive runs in the instance. It stays a
-// release after the plugin archives: rolled back, that release's
-// operator archives again, and the primary it demotes archives its last
-// WAL in its image. The standard one then.
+// release after the plugin took the archive: rolled back to the release
+// before, the operator archives again, and the primary it demotes
+// archives its last WAL in its image. The standard one then.
 func cnpgImage(version string) string {
 	return "ghcr.io/cloudnative-pg/postgresql:" + version + "-system-trixie"
 }

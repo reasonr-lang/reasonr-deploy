@@ -372,7 +372,7 @@ func postgresStore(meta func(string, int) map[string]any, name, endpoint, retent
 	if retention != "" {
 		spec["retentionPolicy"] = retention
 	}
-	return map[string]any{"apiVersion": "barmancloud.cnpg.io/v1", "kind": "ObjectStore", "metadata": meta(name, -1), "spec": spec}
+	return map[string]any{"apiVersion": "barmancloud.cnpg.io/v1", "kind": "ObjectStore", "metadata": meta(name, -2), "spec": spec}
 }
 
 // postgresPlugin is a cluster's use of the store: under pg<major>, so a
@@ -381,48 +381,75 @@ func postgresPlugin(store, major string) map[string]any {
 	return map[string]any{"name": barmanPlugin, "parameters": map[string]any{"barmanObjectName": store, "serverName": "pg" + major}}
 }
 
-// pluginArchives: the Barman Cloud plugin archives the clusters' WAL and
-// takes their backups. Once it archives, a primary without its sidecar
-// cannot be switched over (its demotion archives its last WAL through
-// it): the operator recreates the primary in place, seconds of writes
-// refused (16 s of sign-ins on C1). So one release attaches the plugin —
-// its sidecar rolled out with a switchover, the operator archiving — and
-// the next, before CloudNativePG 1.32 removes its own, gives the plugin
-// the archive (compiler plan 0046); the image follows a release later
-// (cnpgImage).
-var pluginArchives = false
-
-// postgresArchive makes a cluster backed up: its WAL archived and its
-// base backups taken under pg<major>, to the backups' store.
+// postgresArchive makes a cluster backed up by the Barman Cloud plugin:
+// its WAL archived and its base backups taken under pg<major>, to the
+// backups' store. A cluster the operator archived for itself takes the
+// plugin's sidecar first (pgArchiveHook): once the plugin archives, a
+// primary without the sidecar cannot be switched over — its demotion
+// archives its last WAL through it — and the operator recreates it in
+// place, seconds of writes refused (16 s of sign-ins on C1).
 func postgresArchive(spec map[string]any, major string) {
 	p := postgresPlugin("backups", major)
-	if pluginArchives {
-		p["isWALArchiver"] = true
-		spec["plugins"] = []any{p}
-		return
-	}
+	p["isWALArchiver"] = true
 	spec["plugins"] = []any{p}
-	cred := func(key string) map[string]any { return map[string]any{"name": "reasonr-secrets", "key": key} }
-	spec["backup"] = map[string]any{
-		"retentionPolicy": "30d",
-		"barmanObjectStore": map[string]any{
-			"destinationPath": "s3://" + backupBucket + "/" + postgresPrefix,
-			"serverName":      "pg" + major,
-			"endpointURL":     fmt.Sprintf("http://s3:%d", Ports["s3"]),
-			"s3Credentials":   map[string]any{"accessKeyId": cred("s3-access-key"), "secretAccessKey": cred("s3-secret-key")},
-			"wal":             map[string]any{"compression": "gzip", "maxParallel": 8},
-			"data":            map[string]any{"compression": "gzip"},
-		},
+}
+
+// pgArchiveHook is a sync hook before the clusters (compiler plan 0046):
+// a cluster the operator archived for itself — the release before —
+// takes the plugin without its archive first, its sidecar rolled out on
+// every instance with a switchover, and the sync goes on to give the
+// plugin the archive, which changes no pod. A new cluster and one that
+// has the sidecar pass at once. clusters are the clusters by their major.
+func pgArchiveHook(meta func(string, int) map[string]any, clusters map[string]string) []any {
+	var list []string
+	for name, major := range clusters {
+		list = append(list, name+"="+major)
+	}
+	sortStrings(list)
+	job := meta("postgres-archive", -1)
+	job["annotations"].(map[string]any)["argocd.argoproj.io/hook"] = "Sync"
+	job["annotations"].(map[string]any)["argocd.argoproj.io/hook-delete-policy"] = "BeforeHookCreation"
+	return []any{
+		map[string]any{"apiVersion": "v1", "kind": "ServiceAccount", "metadata": meta("postgres-archive", -2)},
+		map[string]any{"apiVersion": "rbac.authorization.k8s.io/v1", "kind": "Role", "metadata": meta("postgres-archive", -2),
+			"rules": []any{
+				map[string]any{"apiGroups": []any{""}, "resources": []any{"pods"}, "verbs": []any{"get", "list"}},
+				map[string]any{"apiGroups": []any{"postgresql.cnpg.io"}, "resources": []any{"clusters"}, "verbs": []any{"get", "patch"}},
+			}},
+		map[string]any{"apiVersion": "rbac.authorization.k8s.io/v1", "kind": "RoleBinding", "metadata": meta("postgres-archive", -2),
+			"roleRef":  map[string]any{"apiGroup": "rbac.authorization.k8s.io", "kind": "Role", "name": "postgres-archive"},
+			"subjects": []any{map[string]any{"kind": "ServiceAccount", "name": "postgres-archive"}}},
+		map[string]any{"apiVersion": "batch/v1", "kind": "Job", "metadata": job,
+			"spec": map[string]any{"backoffLimit": 3, "activeDeadlineSeconds": 1800, "template": map[string]any{"spec": map[string]any{
+				"restartPolicy": "OnFailure", "serviceAccountName": "postgres-archive",
+				"containers": []any{map[string]any{"name": "archive", "image": toolsImage, "command": []any{"bash", "-c", pgArchiveScript},
+					"env": []any{map[string]any{"name": "CLUSTERS", "value": strings.Join(list, " ")}}}}}}}},
 	}
 }
 
-// backupMethod is a scheduled backup's method: the plugin's once it
-// archives.
+const pgArchiveScript = `set -eu
+for c in $CLUSTERS; do
+  name=${c%%=*} major=${c#*=}
+  kubectl get clusters.postgresql.cnpg.io "$name" >/dev/null 2>&1 || continue   # a new cluster starts with the plugin
+  if ! kubectl get clusters.postgresql.cnpg.io "$name" -o jsonpath='{.spec.plugins[*].name}' | grep -q barman-cloud.cloudnative-pg.io; then
+    kubectl patch clusters.postgresql.cnpg.io "$name" --type merge -p "{\"spec\":{\"plugins\":[{\"name\":\"barman-cloud.cloudnative-pg.io\",\"isWALArchiver\":false,\"parameters\":{\"barmanObjectName\":\"backups\",\"serverName\":\"pg$major\"}}]}}"
+    echo "postgres: $name takes the Barman Cloud plugin's sidecar"
+    sleep 5
+  fi
+  for i in $(seq 1 900); do
+    missing=$(kubectl get pod -l "cnpg.io/cluster=$name,cnpg.io/podRole=instance" -o jsonpath='{range .items[*]}{.metadata.name} {.spec.initContainers[*].name}{"\n"}{end}' | grep -vc plugin-barman-cloud || true)
+    phase=$(kubectl get clusters.postgresql.cnpg.io "$name" -o jsonpath='{.status.phase}')
+    [ "$missing" = 0 ] && [ "$phase" = "Cluster in healthy state" ] && break
+    sleep 2
+  done
+  [ "$missing" = 0 ] || { echo "postgres: $name's instances without the sidecar"; exit 1; }
+  echo "postgres: $name has the sidecar on every instance"
+done
+`
+
+// backupMethod is a scheduled backup's method: the plugin's.
 func backupMethod() map[string]any {
-	if pluginArchives {
-		return map[string]any{"method": "plugin", "pluginConfiguration": map[string]any{"name": barmanPlugin}}
-	}
-	return map[string]any{"method": "barmanObjectStore"}
+	return map[string]any{"method": "plugin", "pluginConfiguration": map[string]any{"name": barmanPlugin}}
 }
 
 // tenantsOf are the tenants the engine's configuration serves (tenants:),
