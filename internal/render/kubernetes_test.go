@@ -493,3 +493,28 @@ func TestKubernetesClickHouseCluster(t *testing.T) {
 		t.Errorf("the engine's addresses: %s", got)
 	}
 }
+
+// TestKubernetesRestoreAnalytics: a restored environment's ClickHouse, its
+// namespace's own and empty, has its rows rebuilt from the restored event
+// store before the engine takes traffic (compiler plan 0047).
+func TestKubernetesRestoreAnalytics(t *testing.T) {
+	e, err := env.Load("../check/testdata/platform", "analytics-k8s")
+	if err != nil {
+		t.Fatal(err)
+	}
+	out := t.TempDir()
+	if _, err := Kubernetes(e, out, GitOps{Repo: "https://git.example.com/acme/gitops", Path: "drills/analytics-k8s", Preview: "drill",
+		Restore: &Restore{From: "analytics-k8s", Since: "2026-12-14T10:00:00Z", JournalEnv: "REASONR_DSN", Tenants: []string{"acme"}},
+		Hold:    true}); err != nil {
+		t.Fatal(err)
+	}
+	hooks, _ := os.ReadFile(filepath.Join(out, "env/45-restore.yaml"))
+	for _, want := range []string{"name: restore-analytics", "- analytics", "- rebuild", `argocd.argoproj.io/sync-wave: "7"`} {
+		if !strings.Contains(string(hooks), want) {
+			t.Errorf("no %q in the restore's jobs:\n%s", want, hooks)
+		}
+	}
+	if _, err := os.Stat(filepath.Join(out, "env/20-clickhouse.yaml")); err != nil {
+		t.Errorf("the restored namespace has no ClickHouse of its own: %v", err)
+	}
+}

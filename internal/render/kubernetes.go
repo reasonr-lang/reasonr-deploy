@@ -600,6 +600,12 @@ func Kubernetes(e *env.Environment, out string, g GitOps) ([]string, error) {
 		for i, t := range r.Tenants {
 			hooks = append(hooks, hook("restore-verify-"+t, 6+i, container("verify", "--tenant", t)))
 		}
+		if e.Dependencies["clickhouse"] != nil {
+			// ClickHouse keeps no backups: the restored namespace's own is
+			// empty, its rows rebuilt from the restored event store
+			// (compiler plan 0047).
+			hooks = append(hooks, hook("restore-analytics", 6+len(r.Tenants), container("analytics", "rebuild")))
+		}
 		if err := write("env/45-restore.yaml", hooks...); err != nil {
 			return nil, err
 		}

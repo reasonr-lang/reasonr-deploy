@@ -15,11 +15,25 @@ services:
     extra_hosts: {{ reasonr_extra_hosts | default([]) | reject('match', '^postgres:') | list | to_json }}
     volumes: ["pg:/var/lib/postgresql"]
     healthcheck: {test: ["CMD", "pg_isready", "-U", "reasonr"], interval: 2s, retries: 300}
+{% if reasonr_clickhouse is defined %}
+  # Its own ClickHouse, empty until the analytics are rebuilt: the
+  # environment's keeps the environment's.
+  clickhouse:
+    image: clickhouse/clickhouse-server:{{ reasonr_clickhouse.version }}
+    hostname: clickhouse
+    environment:
+      CLICKHOUSE_USER: reasonr
+      CLICKHOUSE_PASSWORD: "{{ reasonr_secrets['clickhouse-password'] }}"
+      CLICKHOUSE_DEFAULT_ACCESS_MANAGEMENT: "1"
+    volumes: ["./clickhouse.xml:/etc/clickhouse-server/config.d/reasonr.xml:ro"]
+    healthcheck: {test: ["CMD-SHELL", "clickhouse-client --port 9010 --user reasonr --password \"$$CLICKHOUSE_PASSWORD\" --query 'SELECT 1'"], interval: 2s, retries: 150}
+{% endif %}
   engine:
     image: {{ reasonr_artifact.image }}
-    depends_on: {postgres: {condition: service_healthy}}
-    # The restored PostgreSQL by its name here; the rest the environment's.
-    extra_hosts: {{ reasonr_extra_hosts | default([]) | reject('match', '^postgres:') | list | to_json }}
+    depends_on: {postgres: {condition: service_healthy}{% if reasonr_clickhouse is defined %}, clickhouse: {condition: service_healthy}{% endif %}}
+    # The restored PostgreSQL (and ClickHouse) by its name here; the rest
+    # the environment's.
+    extra_hosts: {{ reasonr_extra_hosts | default([]) | reject('match', '^(postgres|clickhouse(-[0-9]+)?):') | list | to_json }}
     command: ["serve", "--model", "/model", "--config", "/etc/reasonr/engine.yaml"]
 {% set modules = [] %}
 {% for m in reasonr_modules | default([]) %}{% set _ = modules.append(m.path + '=/modules/' + loop.index0 | string) %}{% endfor %}

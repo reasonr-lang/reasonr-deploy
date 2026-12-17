@@ -88,7 +88,7 @@ A release of the model thus reaches staging with no step by hand: its tag opens 
 analytics: {type: clickhouse, addr_env: REASONR_CLICKHOUSE_ADDR, user: reasonr, password_env: REASONR_CLICKHOUSE_PASSWORD, cluster: reasonr}
 ```
 
-Its servers restart one at a time, each answering before the next (a changed configuration rolls the StatefulSet). It has no backups: its rows are rebuilt from the event store (`reasonrd analytics rebuild`).
+Its servers restart one at a time, each answering before the next (a changed configuration rolls the StatefulSet). It has no backups: its rows are rebuilt from the event store (`reasonrd analytics rebuild`). A restore gives the restored environment a ClickHouse of its own, empty — in Compose a server of the restore's project (a cluster's configuration on that one server), in Kubernetes the restored namespace's — and rebuilds its analytics before the engine takes traffic; the environment's own ClickHouse is never written. A restore beside on Linux services refuses an environment with ClickHouse for now.
 
 ## Backups and restores
 

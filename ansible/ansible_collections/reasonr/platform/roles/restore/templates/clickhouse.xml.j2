@@ -1,0 +1,24 @@
+<!-- {{ ansible_managed }} -->
+<!-- The restored environment's own ClickHouse, empty: its analytics are
+     rebuilt from the restored event store (compiler plan 0047). It answers
+     at the environment's port, and a cluster's configuration is a cluster
+     of this one server. -->
+<clickhouse>
+  <tcp_port>9010</tcp_port>
+  <merge_tree>
+    <non_replicated_deduplication_window>10000</non_replicated_deduplication_window>
+  </merge_tree>
+{% if (reasonr_clickhouse.instances | default(1) | int) > 1 or (reasonr_clickhouse.hosts | default([]) | length) > 1 %}
+  <macros><shard>1</shard><replica>clickhouse</replica></macros>
+  <interserver_http_host>clickhouse</interserver_http_host>
+  <remote_servers><reasonr><shard><replica><host>clickhouse</host><port>9010</port></replica></shard></reasonr></remote_servers>
+  <keeper_server>
+    <tcp_port>9181</tcp_port>
+    <server_id>1</server_id>
+    <log_storage_path>/var/lib/clickhouse/coordination/log</log_storage_path>
+    <snapshot_storage_path>/var/lib/clickhouse/coordination/snapshots</snapshot_storage_path>
+    <raft_configuration><server><id>1</id><hostname>clickhouse</hostname><port>9234</port></server></raft_configuration>
+  </keeper_server>
+  <zookeeper><node><host>clickhouse</host><port>9181</port></node></zookeeper>
+{% endif %}
+</clickhouse>
