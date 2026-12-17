@@ -9,8 +9,8 @@ name: drill
 #   on: { schedule: [{ cron: "0 4 1 * *" }] }
 #   jobs:
 #     drill:
-#       uses: tycheg/reasonr-deploy/.github/workflows/drill.yml@v0.7.9
-#       with: { deploy-ref: v0.7.9, environment: staging-k8s, gitops: "${{ vars.GITOPS }}" }
+#       uses: tycheg/reasonr-deploy/.github/workflows/drill.yml@v0.7.10
+#       with: { deploy-ref: v0.7.10, environment: staging-k8s, gitops: "${{ vars.GITOPS }}" }
 #       secrets: { gitops-token: "${{ secrets.GITOPS_TOKEN }}", kubeconfig: "${{ secrets.KUBECONFIG }}", probe-password: "${{ secrets.PROBE_PASSWORD }}" }
 
 on:
