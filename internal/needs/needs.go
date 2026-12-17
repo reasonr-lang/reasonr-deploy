@@ -105,6 +105,31 @@ func Config(file string) (Set, error) {
 	return s, nil
 }
 
+// ClickHouseStores are the engine's stores on ClickHouse by name, each
+// with its cluster: a cluster of copies names it.
+func ClickHouseStores(file string) (map[string]string, error) {
+	data, err := os.ReadFile(file)
+	if err != nil {
+		return nil, err
+	}
+	var c struct {
+		Stores map[string]struct {
+			Type    string `yaml:"type"`
+			Cluster string `yaml:"cluster"`
+		} `yaml:"stores"`
+	}
+	if err := yaml.Unmarshal(data, &c); err != nil {
+		return nil, fmt.Errorf("%s: %v", file, err)
+	}
+	out := map[string]string{}
+	for name, s := range c.Stores {
+		if s.Type == "clickhouse" {
+			out[name] = s.Cluster
+		}
+	}
+	return out, nil
+}
+
 // pluginDeps maps an adapter module to the dependency it talks to.
 var pluginDeps = map[string]string{
 	"reasonr-postgres":   "postgres",

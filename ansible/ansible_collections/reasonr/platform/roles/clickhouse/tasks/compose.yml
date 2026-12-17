@@ -6,6 +6,20 @@
     mode: "0750"
   become: true
 
+- name: Its servers' configuration
+  ansible.builtin.template:
+    src: reasonr.xml.j2
+    dest: "/opt/reasonr/clickhouse/{{ 'reasonr.xml' if ch_n | int == 1 else 'reasonr-' ~ item ~ '.xml' }}"
+    mode: "0644"
+  vars:
+    ch_n: "{{ reasonr_clickhouse.instances | default(1) | int }}"
+    ch_members: "{{ [] if ch_n | int == 1 else range(1, ch_n | int + 1) | map('string') | map('regex_replace', '^', 'clickhouse-') | list }}"
+    ch_me: "{{ item }}"
+    ch_native: 9000
+  loop: "{{ range(1, (reasonr_clickhouse.instances | default(1) | int) + 1) | list }}"
+  become: true
+  register: ch_config
+
 - name: The clickhouse's Compose project
   ansible.builtin.template:
     src: compose.yaml.j2
@@ -19,4 +33,25 @@
     state: present
     wait: true
     wait_timeout: 300
+  become: true
+  register: ch_up
+
+# A server takes a changed configuration when it restarts: one at a time,
+# healthy before the next, so a cluster keeps Keeper's quorum and most
+# servers for the writes. A server just made has read it.
+- name: The servers of a changed configuration, one at a time
+  ansible.builtin.shell: |
+    set -e
+    cd /opt/reasonr/clickhouse
+    docker compose restart {{ svc }}
+    for _ in $(seq 150); do
+      [ "$(docker compose ps --format '{% raw %}{{.Health}}{% endraw %}' {{ svc }})" = healthy ] && exit 0
+      sleep 2
+    done
+    echo "{{ svc }} is not healthy" >&2; exit 1
+  vars:
+    svc: "{{ 'clickhouse' if (reasonr_clickhouse.instances | default(1) | int) == 1 else 'clickhouse-' ~ item.item }}"
+  loop: "{{ ch_config.results | selectattr('changed') | list }}"
+  loop_control: {label: "{{ svc }}"}
+  when: ch_up is not changed
   become: true

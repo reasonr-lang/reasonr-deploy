@@ -207,7 +207,7 @@ type From struct {
 
 // MinInstances are the fewest instances of a dependency in several: a
 // quorum of three where its store needs one.
-var MinInstances = map[string]int{"postgres": 2, "keycloak": 2, "vault": 3, "s3": 3}
+var MinInstances = map[string]int{"postgres": 2, "keycloak": 2, "vault": 3, "s3": 3, "clickhouse": 3}
 
 // Service is a process of the product's own: placed with the engine.
 type Service struct {

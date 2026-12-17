@@ -1,6 +1,7 @@
 ---
 # ClickHouse as a Linux service: the vendor's packages of the version, the
-# native port 9010 (the S3's is 9000 on a shared host), the engine's user.
+# native port 9010 (the S3's is 9000 on a shared host), the engine's user;
+# on several hosts a cluster that keeps the data on each.
 - name: The vendor's key
   ansible.builtin.get_url:
     url: https://packages.clickhouse.com/rpm/lts/repodata/repomd.xml.key
@@ -48,17 +49,20 @@
   become: true
   when: ansible_os_family == 'RedHat'
 
-- name: Its addresses and ports
-  ansible.builtin.copy:
+# On several hosts a cluster, Keeper on each: clickhouse-1… as the hosts
+# role names them.
+- name: Its addresses, ports and cluster
+  ansible.builtin.template:
+    src: reasonr.xml.j2
     dest: /etc/clickhouse-server/config.d/reasonr.xml
-    content: |
-      <clickhouse>
-        <listen_host>0.0.0.0</listen_host>
-        <tcp_port>9010</tcp_port>
-      </clickhouse>
     owner: clickhouse
     group: clickhouse
     mode: "0640"
+  vars:
+    ch_systemd: true
+    ch_members: "{{ [] if groups['reasonr_clickhouse'] | length == 1 else range(1, groups['reasonr_clickhouse'] | length + 1) | map('string') | map('regex_replace', '^', 'clickhouse-') | list }}"
+    ch_me: "{{ groups['reasonr_clickhouse'].index(inventory_hostname) + 1 }}"
+    ch_native: 9010
   become: true
   notify: restart clickhouse
 

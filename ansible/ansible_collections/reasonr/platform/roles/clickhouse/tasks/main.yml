@@ -1,7 +1,8 @@
 ---
-# ClickHouse, the analytics store (compiler plan 0047, A10): one node, the
-# engine's user reasonr with the right to make its tenants' BI users. Its
-# data is the engine's rows, rebuilt from the event store: restoring it is
-# reasonrd analytics rebuild, not a backup.
+# ClickHouse, the analytics store (compiler plan 0047, A10): one server or a
+# cluster of three or more that each keep the whole data set, Keeper on
+# each; the engine's user reasonr with the right to make its tenants' BI
+# users. Its data is the engine's rows, rebuilt from the event store:
+# restoring it is reasonrd analytics rebuild, not a backup.
 - name: The clickhouse by its mode
   ansible.builtin.include_tasks: "{{ reasonr_clickhouse.mode | default('compose') }}.yml"

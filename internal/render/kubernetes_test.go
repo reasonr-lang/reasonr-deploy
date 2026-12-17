@@ -464,3 +464,32 @@ func TestKubernetesClickHouse(t *testing.T) {
 		}
 	}
 }
+
+// TestKubernetesClickHouseCluster: three servers that keep the data each,
+// Keeper on each, by their names in the headless Service; the engine given
+// every one.
+func TestKubernetesClickHouseCluster(t *testing.T) {
+	e, err := env.Load("../check/testdata/platform", "analytics-cluster")
+	if err != nil {
+		t.Fatal(err)
+	}
+	out := t.TempDir()
+	if _, err := Kubernetes(e, out, GitOps{Repo: "https://git.example.com/acme/gitops", Path: "analytics"}); err != nil {
+		t.Fatal(err)
+	}
+	data, err := os.ReadFile(filepath.Join(out, "env/20-clickhouse.yaml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{"replicas: 3", "podManagementPolicy: Parallel", "serviceName: clickhouse-members", "clusterIP: None",
+		"kind: PodDisruptionBudget", "<replica from_env=\"CH_NAME\"/>", "<server_id from_env=\"CH_KEEPER_ID\"/>",
+		"<host>clickhouse-2.clickhouse-members</host><port>9000</port>", "<server><id>3</id><hostname>clickhouse-2.clickhouse-members</hostname>",
+		"value: $(POD_NAME).clickhouse-members", "CH_KEEPER_ID=$(( ${POD_NAME##*-} + 1 ))", "reasonr.dev/config:"} {
+		if !strings.Contains(string(data), want) {
+			t.Errorf("no %q in the ClickHouse:\n%s", want, data)
+		}
+	}
+	if got := Connection(e, "clickhouse"); got != "clickhouse-0.clickhouse-members:9000,clickhouse-1.clickhouse-members:9000,clickhouse-2.clickhouse-members:9000" {
+		t.Errorf("the engine's addresses: %s", got)
+	}
+}

@@ -201,4 +201,16 @@ func TestAnsibleClickHouse(t *testing.T) {
 	if i := strings.Index(site, "reasonr.platform.clickhouse"); i < 0 || i > strings.Index(site, "reasonr.platform.engine") {
 		t.Errorf("the clickhouse before the engine:\n%s", site)
 	}
+	// Three servers on the host, or on three hosts: the engine is given
+	// each.
+	e.Dependencies["clickhouse"].Instances = 3
+	if got := Connection(e, "clickhouse"); got != "clickhouse:9010,clickhouse:9011,clickhouse:9012" {
+		t.Errorf("Compose's servers: %s", got)
+	}
+	e.Dependencies["clickhouse"].Instances = 0
+	e.Dependencies["clickhouse"].Placement = env.Systemd
+	e.Dependencies["clickhouse"].Hosts = []string{"a", "b", "c"}
+	if got := Connection(e, "clickhouse"); got != "clickhouse-1:9010,clickhouse-2:9010,clickhouse-3:9010" {
+		t.Errorf("the hosts' servers: %s", got)
+	}
 }

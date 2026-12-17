@@ -225,6 +225,28 @@ func Connection(e *env.Environment, part string) string {
 	if d := e.Dependencies[part]; d != nil && part == "postgres" && d.Placement == env.Kubernetes && d.Instances > 1 {
 		return fmt.Sprintf("postgres-members:%d", Ports[part])
 	}
+	// ClickHouse of several servers: every one, the store takes the first
+	// that answers (compiler plan 0047, A10).
+	if d := e.Dependencies[part]; d != nil && part == "clickhouse" {
+		var members []string
+		switch {
+		case d.Placement == env.Kubernetes && d.Instances > 1:
+			for i := range d.Instances {
+				members = append(members, fmt.Sprintf("clickhouse-%d.clickhouse-members:9000", i))
+			}
+		case d.Placement == env.Compose && d.Instances > 1:
+			for i := range d.Instances {
+				members = append(members, fmt.Sprintf("clickhouse:%d", Ports[part]+i))
+			}
+		case d.Placement == env.Systemd && len(d.Hosts) > 1:
+			for i := range d.Hosts {
+				members = append(members, fmt.Sprintf("clickhouse-%d:%d", i+1, Ports[part]))
+			}
+		}
+		if len(members) > 0 {
+			return strings.Join(members, ",")
+		}
+	}
 	return fmt.Sprintf("%s:%d", part, Ports[part])
 }
 
