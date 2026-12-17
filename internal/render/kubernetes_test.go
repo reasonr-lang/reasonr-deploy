@@ -441,3 +441,80 @@ func TestStateRole(t *testing.T) {
 		}
 	}
 }
+
+// TestKubernetesClickHouse: the analytics store as a StatefulSet and its
+// Service at the port the engine reaches (compiler plan 0047, A10).
+func TestKubernetesClickHouse(t *testing.T) {
+	e, err := env.Load("../check/testdata/platform", "analytics-k8s")
+	if err != nil {
+		t.Fatal(err)
+	}
+	out := t.TempDir()
+	if _, err := Kubernetes(e, out, GitOps{Repo: "https://git.example.com/acme/gitops", Path: "analytics"}); err != nil {
+		t.Fatal(err)
+	}
+	data, err := os.ReadFile(filepath.Join(out, "env/20-clickhouse.yaml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{"kind: StatefulSet", "clickhouse/clickhouse-server:26.11", "key: clickhouse-password",
+		"CLICKHOUSE_DEFAULT_ACCESS_MANAGEMENT", "kind: Service", "port: 9010", "targetPort: 9000", "mountPath: /var/lib/clickhouse"} {
+		if !strings.Contains(string(data), want) {
+			t.Errorf("no %q in the ClickHouse:\n%s", want, data)
+		}
+	}
+}
+
+// TestKubernetesClickHouseCluster: three servers that keep the data each,
+// Keeper on each, by their names in the headless Service; the engine given
+// every one.
+func TestKubernetesClickHouseCluster(t *testing.T) {
+	e, err := env.Load("../check/testdata/platform", "analytics-cluster")
+	if err != nil {
+		t.Fatal(err)
+	}
+	out := t.TempDir()
+	if _, err := Kubernetes(e, out, GitOps{Repo: "https://git.example.com/acme/gitops", Path: "analytics"}); err != nil {
+		t.Fatal(err)
+	}
+	data, err := os.ReadFile(filepath.Join(out, "env/20-clickhouse.yaml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{"replicas: 3", "podManagementPolicy: Parallel", "serviceName: clickhouse-members", "clusterIP: None",
+		"kind: PodDisruptionBudget", "<replica from_env=\"CH_NAME\"/>", "<server_id from_env=\"CH_KEEPER_ID\"/>",
+		"<host>clickhouse-2.clickhouse-members</host><port>9000</port>", "<server><id>3</id><hostname>clickhouse-2.clickhouse-members</hostname>",
+		"value: $(POD_NAME).clickhouse-members", "CH_KEEPER_ID=$(( ${POD_NAME##*-} + 1 ))", "reasonr.dev/config:"} {
+		if !strings.Contains(string(data), want) {
+			t.Errorf("no %q in the ClickHouse:\n%s", want, data)
+		}
+	}
+	if got := Connection(e, "clickhouse"); got != "clickhouse-0.clickhouse-members:9000,clickhouse-1.clickhouse-members:9000,clickhouse-2.clickhouse-members:9000" {
+		t.Errorf("the engine's addresses: %s", got)
+	}
+}
+
+// TestKubernetesRestoreAnalytics: a restored environment's ClickHouse, its
+// namespace's own and empty, has its rows rebuilt from the restored event
+// store before the engine takes traffic (compiler plan 0047).
+func TestKubernetesRestoreAnalytics(t *testing.T) {
+	e, err := env.Load("../check/testdata/platform", "analytics-k8s")
+	if err != nil {
+		t.Fatal(err)
+	}
+	out := t.TempDir()
+	if _, err := Kubernetes(e, out, GitOps{Repo: "https://git.example.com/acme/gitops", Path: "drills/analytics-k8s", Preview: "drill",
+		Restore: &Restore{From: "analytics-k8s", Since: "2026-12-14T10:00:00Z", JournalEnv: "REASONR_DSN", Tenants: []string{"acme"}},
+		Hold:    true}); err != nil {
+		t.Fatal(err)
+	}
+	hooks, _ := os.ReadFile(filepath.Join(out, "env/45-restore.yaml"))
+	for _, want := range []string{"name: restore-analytics", "- analytics", "- rebuild", `argocd.argoproj.io/sync-wave: "7"`} {
+		if !strings.Contains(string(hooks), want) {
+			t.Errorf("no %q in the restore's jobs:\n%s", want, hooks)
+		}
+	}
+	if _, err := os.Stat(filepath.Join(out, "env/20-clickhouse.yaml")); err != nil {
+		t.Errorf("the restored namespace has no ClickHouse of its own: %v", err)
+	}
+}

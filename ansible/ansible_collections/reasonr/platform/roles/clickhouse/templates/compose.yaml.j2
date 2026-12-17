@@ -1,0 +1,36 @@
+# {{ ansible_managed }}
+{% set n = reasonr_clickhouse.instances | default(1) | int %}
+name: reasonr-clickhouse
+services:
+{% for i in range(1, n + 1) %}
+  {{ 'clickhouse' if n == 1 else 'clickhouse-' ~ i }}:
+    image: clickhouse/clickhouse-server:{{ reasonr_clickhouse.version }}
+    restart: unless-stopped
+{% if n > 1 %}
+    hostname: clickhouse-{{ i }}
+{% endif %}
+    extra_hosts: {{ reasonr_extra_hosts | default([]) | to_json }}
+    environment:
+      CLICKHOUSE_USER: reasonr
+      CLICKHOUSE_PASSWORD: "{{ reasonr_secrets['clickhouse-password'] }}"
+      # The engine makes each tenant's read-only BI user (compiler plan 0047, D11).
+      CLICKHOUSE_DEFAULT_ACCESS_MANAGEMENT: "1"
+{% if n > 1 %}
+    # A cluster of {{ n }} on the project's network: the engine reaches each
+    # at its port on the host.
+{% endif %}
+    ports: ["{{ 9010 + i - 1 }}:9000"]
+    ulimits:
+      nofile: {soft: 262144, hard: 262144}
+    volumes:
+      - "data{{ '' if n == 1 else '-' ~ i }}:/var/lib/clickhouse"
+      - "./{{ 'reasonr.xml' if n == 1 else 'reasonr-' ~ i ~ '.xml' }}:/etc/clickhouse-server/config.d/reasonr.xml:ro"
+    healthcheck:
+      test: ["CMD-SHELL", "clickhouse-client --user reasonr --password \"$$CLICKHOUSE_PASSWORD\" --query 'SELECT 1'"]
+      interval: 2s
+      retries: 60
+{% endfor %}
+volumes:
+{% for i in range(1, n + 1) %}
+  data{{ '' if n == 1 else '-' ~ i }}: {}
+{% endfor %}

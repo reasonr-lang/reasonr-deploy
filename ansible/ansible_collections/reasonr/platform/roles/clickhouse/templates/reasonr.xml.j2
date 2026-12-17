@@ -1,0 +1,50 @@
+<!-- {{ ansible_managed }} -->
+<clickhouse>
+{% if ch_systemd | default(false) %}
+  <listen_host>0.0.0.0</listen_host>
+  <!-- The native port: not its 9000, the S3's on a shared host. -->
+  <tcp_port>9010</tcp_port>
+{% endif %}
+  <!-- A table keeps its last blocks' deduplication tokens, so a batch the
+       engine retries after a failure is written once (compiler plan 0047).
+       A table kept on every server of a cluster keeps them by default. -->
+  <merge_tree>
+    <non_replicated_deduplication_window>10000</non_replicated_deduplication_window>
+  </merge_tree>
+{% if ch_members | length > 1 %}
+  <!-- A cluster of {{ ch_members | length }} servers that each keep the whole data set, Keeper
+       on each: the engine's store names it (cluster: reasonr) and makes each
+       tenant's database on every server. -->
+  <macros>
+    <shard>1</shard>
+    <replica>{{ ch_members[ch_me - 1] }}</replica>
+  </macros>
+  <interserver_http_host>{{ ch_members[ch_me - 1] }}</interserver_http_host>
+  <remote_servers>
+    <reasonr>
+      <shard>
+        <internal_replication>true</internal_replication>
+{% for m in ch_members %}
+        <replica><host>{{ m }}</host><port>{{ ch_native }}</port></replica>
+{% endfor %}
+      </shard>
+    </reasonr>
+  </remote_servers>
+  <keeper_server>
+    <tcp_port>9181</tcp_port>
+    <server_id>{{ ch_me }}</server_id>
+    <log_storage_path>/var/lib/clickhouse/coordination/log</log_storage_path>
+    <snapshot_storage_path>/var/lib/clickhouse/coordination/snapshots</snapshot_storage_path>
+    <raft_configuration>
+{% for m in ch_members %}
+      <server><id>{{ loop.index }}</id><hostname>{{ m }}</hostname><port>9234</port></server>
+{% endfor %}
+    </raft_configuration>
+  </keeper_server>
+  <zookeeper>
+{% for m in ch_members %}
+    <node><host>{{ m }}</host><port>9181</port></node>
+{% endfor %}
+  </zookeeper>
+{% endif %}
+</clickhouse>

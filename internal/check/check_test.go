@@ -156,3 +156,31 @@ func TestProblems(t *testing.T) {
 		}
 	}
 }
+
+// TestClickHouseCluster: ClickHouse of several servers — three at least,
+// for Keeper's quorum, and the engine's store naming the cluster.
+func TestClickHouseCluster(t *testing.T) {
+	for _, tc := range []struct {
+		env       string
+		instances int
+		want      string
+	}{
+		{"analytics-cluster", 3, ""},
+		{"analytics-k8s", 3, "error: deploy/environments/analytics/engine.yaml: stores.analytics: ClickHouse is a cluster of 3 servers: cluster: reasonr"},
+		{"analytics-cluster", 2, "error: dependencies.clickhouse: 2 instances: at least 3"},
+		{"analytics-cluster", 1, "error: deploy/environments/analytics-cluster/engine.yaml: stores.analytics: cluster reasonr, but ClickHouse is one server"},
+	} {
+		e, err := env.Load("testdata/platform", tc.env)
+		if err != nil {
+			t.Fatal(err)
+		}
+		e.Dependencies["clickhouse"].Instances = tc.instances
+		var got []string
+		for _, p := range Environment(e, "testdata/platform/src/engine/components.yaml") {
+			got = append(got, p.String())
+		}
+		if all := strings.Join(got, "\n"); tc.want == "" && all != "" || !strings.Contains(all, tc.want) {
+			t.Errorf("%s of %d: %q, want %q", tc.env, tc.instances, all, tc.want)
+		}
+	}
+}

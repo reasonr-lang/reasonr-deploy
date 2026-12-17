@@ -1,6 +1,8 @@
 package render
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -362,6 +364,66 @@ func Kubernetes(e *env.Environment, out string, g GitOps) ([]string, error) {
 			return nil, err
 		}
 	}
+	if d := e.Dependencies["clickhouse"]; d != nil && d.Placement == env.Kubernetes {
+		// The analytics store (compiler plan 0047, A10): one server or a
+		// cluster of n that each keep the whole data set, Keeper on each;
+		// the engine's user reasonr, who makes the tenants' BI users. Its
+		// rows are rebuilt from the event store (reasonrd analytics
+		// rebuild), so it has no backups of its own.
+		n := max(d.Instances, 1)
+		envs := []any{
+			map[string]any{"name": "CLICKHOUSE_USER", "value": "reasonr"},
+			map[string]any{"name": "CLICKHOUSE_PASSWORD", "valueFrom": secretRef("clickhouse-password")},
+			map[string]any{"name": "CLICKHOUSE_DEFAULT_ACCESS_MANAGEMENT", "value": "1"},
+		}
+		// Its HTTP interface's ping: the server's newer images leave no
+		// shell to a probe's exec.
+		probe := map[string]any{"httpGet": map[string]any{"path": "/ping", "port": 8123}, "periodSeconds": 2}
+		conf := clickhouseConfig(n)
+		c := map[string]any{"name": "clickhouse", "image": "clickhouse/clickhouse-server:" + d.Version, "env": envs,
+			"ports":          []any{map[string]any{"name": "native", "containerPort": 9000}},
+			"readinessProbe": probe,
+			"volumeMounts": []any{map[string]any{"name": "data", "mountPath": "/var/lib/clickhouse"},
+				map[string]any{"name": "config", "mountPath": "/etc/clickhouse-server/config.d/reasonr.xml", "subPath": "reasonr.xml"}}}
+		sum := sha256.Sum256([]byte(conf))
+		spec := map[string]any{"serviceName": "clickhouse", "replicas": n, "selector": map[string]any{"matchLabels": map[string]any{"app": "clickhouse"}},
+			// A changed configuration rolls the servers, one at a time.
+			"template": map[string]any{"metadata": map[string]any{"labels": map[string]any{"app": "clickhouse"},
+				"annotations": map[string]any{"reasonr.dev/config": hex.EncodeToString(sum[:8])}},
+				"spec": map[string]any{"containers": []any{c},
+					"volumes": []any{map[string]any{"name": "config", "configMap": map[string]any{"name": "clickhouse"}}}}},
+			"volumeClaimTemplates": []any{map[string]any{"metadata": map[string]any{"name": "data"},
+				"spec": map[string]any{"accessModes": []any{"ReadWriteOnce"}, "resources": map[string]any{"requests": map[string]any{"storage": "10Gi"}}}}}}
+		docs := []any{map[string]any{"apiVersion": "v1", "kind": "ConfigMap", "metadata": meta("clickhouse", -2), "data": map[string]any{"reasonr.xml": conf}}}
+		if n > 1 {
+			// Each server by its name in the headless Service: its macro,
+			// its address for the others' fetches and its Keeper's number
+			// (the pod's ordinal + 1). They start together, Keeper's
+			// quorum, and stop one at a time.
+			c["env"] = append(envs,
+				map[string]any{"name": "POD_NAME", "valueFrom": map[string]any{"fieldRef": map[string]any{"fieldPath": "metadata.name"}}},
+				map[string]any{"name": "CH_NAME", "value": "$(POD_NAME).clickhouse-members"})
+			c["command"] = []any{"sh", "-c", `export CH_KEEPER_ID=$(( ${POD_NAME##*-} + 1 )); exec /entrypoint.sh`}
+			c["ports"] = []any{map[string]any{"name": "native", "containerPort": 9000}, map[string]any{"name": "interserver", "containerPort": 9009},
+				map[string]any{"name": "keeper", "containerPort": 9181}, map[string]any{"name": "raft", "containerPort": 9234}}
+			spec["serviceName"] = "clickhouse-members"
+			spec["podManagementPolicy"] = "Parallel"
+			docs = append(docs,
+				map[string]any{"apiVersion": "v1", "kind": "Service", "metadata": meta("clickhouse-members", -2),
+					"spec": map[string]any{"clusterIP": "None", "publishNotReadyAddresses": true, "selector": map[string]any{"app": "clickhouse"},
+						"ports": []any{map[string]any{"name": "native", "port": 9000}, map[string]any{"name": "interserver", "port": 9009},
+							map[string]any{"name": "keeper", "port": 9181}, map[string]any{"name": "raft", "port": 9234}}}},
+				map[string]any{"apiVersion": "policy/v1", "kind": "PodDisruptionBudget", "metadata": meta("clickhouse", -2),
+					"spec": map[string]any{"maxUnavailable": 1, "selector": map[string]any{"matchLabels": map[string]any{"app": "clickhouse"}}}})
+		}
+		svc := map[string]any{"apiVersion": "v1", "kind": "Service", "metadata": meta("clickhouse", -2),
+			"spec": map[string]any{"selector": map[string]any{"app": "clickhouse"},
+				"ports": []any{map[string]any{"name": "clickhouse", "port": Ports["clickhouse"], "targetPort": 9000}}}}
+		sts := map[string]any{"apiVersion": "apps/v1", "kind": "StatefulSet", "metadata": meta("clickhouse", -2), "spec": spec}
+		if err := write("env/20-clickhouse.yaml", append(docs, sts, svc)...); err != nil {
+			return nil, err
+		}
+	}
 	if d := e.Dependencies["keycloak"]; d != nil && d.Placement == env.Kubernetes && g.Preview != "" {
 		// The environment's Keycloak, by its name in this namespace.
 		svc := map[string]any{"apiVersion": "v1", "kind": "Service", "metadata": meta("keycloak", 0),
@@ -538,6 +600,12 @@ func Kubernetes(e *env.Environment, out string, g GitOps) ([]string, error) {
 		for i, t := range r.Tenants {
 			hooks = append(hooks, hook("restore-verify-"+t, 6+i, container("verify", "--tenant", t)))
 		}
+		if e.Dependencies["clickhouse"] != nil {
+			// ClickHouse keeps no backups: the restored namespace's own is
+			// empty, its rows rebuilt from the restored event store
+			// (compiler plan 0047).
+			hooks = append(hooks, hook("restore-analytics", 6+len(r.Tenants), container("analytics", "rebuild")))
+		}
 		if err := write("env/45-restore.yaml", hooks...); err != nil {
 			return nil, err
 		}
@@ -607,6 +675,59 @@ func AppImage(e *env.Environment) string { return appImage(e.Artifact.Image) }
 
 func secretVar(name string) string {
 	return "SECRET_" + strings.ToUpper(strings.NewReplacer("-", "_", ".", "_").Replace(name))
+}
+
+// clickhouseConfig is the ClickHouse servers' configuration of a cluster of
+// n: a table's last blocks' deduplication tokens kept (compiler plan 0047);
+// of several, the cluster reasonr of the pods by their names, Keeper on
+// each. A server's own name and Keeper's number come from its environment.
+func clickhouseConfig(n int) string {
+	var b strings.Builder
+	b.WriteString(`<clickhouse>
+  <!-- A table keeps its last blocks' deduplication tokens, so a batch the
+       engine retries after a failure is written once. -->
+  <merge_tree>
+    <non_replicated_deduplication_window>10000</non_replicated_deduplication_window>
+  </merge_tree>
+`)
+	if n > 1 {
+		b.WriteString(`  <macros>
+    <shard>1</shard>
+    <replica from_env="CH_NAME"/>
+  </macros>
+  <interserver_http_host from_env="CH_NAME"/>
+  <remote_servers>
+    <reasonr>
+      <shard>
+        <internal_replication>true</internal_replication>
+`)
+		for i := range n {
+			fmt.Fprintf(&b, "        <replica><host>clickhouse-%d.clickhouse-members</host><port>9000</port></replica>\n", i)
+		}
+		b.WriteString(`      </shard>
+    </reasonr>
+  </remote_servers>
+  <keeper_server>
+    <tcp_port>9181</tcp_port>
+    <server_id from_env="CH_KEEPER_ID"/>
+    <log_storage_path>/var/lib/clickhouse/coordination/log</log_storage_path>
+    <snapshot_storage_path>/var/lib/clickhouse/coordination/snapshots</snapshot_storage_path>
+    <raft_configuration>
+`)
+		for i := range n {
+			fmt.Fprintf(&b, "      <server><id>%d</id><hostname>clickhouse-%d.clickhouse-members</hostname><port>9234</port></server>\n", i+1, i)
+		}
+		b.WriteString(`    </raft_configuration>
+  </keeper_server>
+  <zookeeper>
+`)
+		for i := range n {
+			fmt.Fprintf(&b, "    <node><host>clickhouse-%d.clickhouse-members</host><port>9181</port></node>\n", i)
+		}
+		b.WriteString("  </zookeeper>\n")
+	}
+	b.WriteString("</clickhouse>\n")
+	return b.String()
 }
 
 func secretRef(name string) map[string]any {

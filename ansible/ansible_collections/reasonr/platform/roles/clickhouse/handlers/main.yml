@@ -1,0 +1,16 @@
+---
+# One host at a time, answering before the next: a cluster keeps Keeper's
+# quorum and most servers for the writes.
+- name: restart clickhouse
+  ansible.builtin.shell: |
+    systemctl restart clickhouse-server
+    for _ in $(seq 150); do
+      clickhouse-client --port 9010 --user reasonr --password "$CH_PASSWORD" --query "SELECT 1" >/dev/null 2>&1 && exit 0
+      sleep 2
+    done
+    echo "clickhouse-server does not answer" >&2; exit 1
+  environment:
+    CH_PASSWORD: "{{ reasonr_secrets['clickhouse-password'] }}"
+  throttle: 1
+  no_log: true
+  become: true

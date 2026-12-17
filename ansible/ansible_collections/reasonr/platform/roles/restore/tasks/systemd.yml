@@ -6,6 +6,14 @@
 # (transient units in the release's filesystem), the forget journal
 # replayed from the environment's own before it serves; a drill also
 # restores Vault's newest snapshot into a scratch Vault, then deletes it all.
+# ClickHouse keeps no backups and a restore beside on Linux services has no
+# server of its own for it: the restored engine would write the
+# environment's analytics.
+- name: No ClickHouse
+  ansible.builtin.fail:
+    msg: "a restore beside on Linux services with ClickHouse is not supported yet: restore it in Compose or Kubernetes, or rebuild the analytics there (reasonrd analytics rebuild)"
+  when: reasonr_clickhouse is defined
+
 - name: The start
   ansible.builtin.set_fact:
     restore_started: "{{ now(utc=true).timestamp() | int }}"

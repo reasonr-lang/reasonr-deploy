@@ -60,6 +60,14 @@
     mode: "0640"
   become: true
 
+- name: Its own ClickHouse's configuration
+  when: reasonr_clickhouse is defined
+  ansible.builtin.template:
+    src: clickhouse.xml.j2
+    dest: "{{ restore_dir }}/clickhouse.xml"
+    mode: "0644"
+  become: true
+
 - name: PostgreSQL recovering to the point
   ansible.builtin.command: docker compose -p {{ restore_project }} up -d --wait postgres
   args:
@@ -104,6 +112,17 @@
   register: verify
   become: true
 
+# ClickHouse keeps no backups: its rows are rebuilt from the restored
+# event store before any traffic (compiler plan 0047).
+- name: The analytics rebuilt from the event store
+  when: reasonr_clickhouse is defined
+  ansible.builtin.command: >-
+    docker compose -p {{ restore_project }} run --rm engine analytics rebuild --model /model --config /etc/reasonr/engine.yaml
+  args:
+    chdir: "{{ restore_dir }}"
+  register: rebuild
+  become: true
+
 - name: The engine up
   ansible.builtin.command: docker compose -p {{ restore_project }} up -d engine
   args:
@@ -135,6 +154,7 @@
       {{ 'to ' ~ reasonr_restore.to if reasonr_restore.to else 'to the latest point' }};
       replay: {{ replay.stderr_lines | select('search', 'forget') | list | last | default('') }};
       verify: {{ verify.results | map(attribute='stdout') | join('; ') }};
+      {{ 'analytics: ' ~ (rebuild.stdout_lines | default([]) | length) ~ ' tenants rebuilt;' if reasonr_clickhouse is defined else '' }}
       {{ 'check: ' ~ (restore_check.stdout_lines | default([]) | join(' ')) ~ ';' if reasonr_restore.check | default('') != '' else '' }}
       RTO={{ now(utc=true).timestamp() | int - restore_started | int }}s
 

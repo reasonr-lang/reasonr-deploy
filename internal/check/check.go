@@ -37,12 +37,13 @@ func (p Problem) String() string {
 // Supported are the versions of each dependency the framework's release is
 // tested with (plan 0042 §6, the support matrix), by their major version.
 var Supported = map[string][]string{
-	"postgres": {"17", "18", "19"},
-	"mongodb":  {"8.0", "9.0"},
-	"kafka":    {"4"},
-	"vault":    {"1", "2"},
-	"keycloak": {"26"},
-	"s3":       {"1"},
+	"postgres":   {"17", "18", "19"},
+	"mongodb":    {"8.0", "9.0"},
+	"clickhouse": {"25", "26"},
+	"kafka":      {"4"},
+	"vault":      {"1", "2"},
+	"keycloak":   {"26"},
+	"s3":         {"1"},
 }
 
 // Servers are the implementations a dependency may name.
@@ -170,6 +171,9 @@ func Environment(e *env.Environment, manifest string) []Problem {
 			}
 			if len(d.Etcd) > 0 {
 				hosts(e, "dependencies."+name+".etcd", d.Etcd, errf)
+			}
+			if name == "clickhouse" {
+				clickhouse(e, d, config, errf)
 			}
 			if d.Instances > 1 {
 				switch min, ok := env.MinInstances[name]; {
@@ -314,6 +318,39 @@ func Environment(e *env.Environment, manifest string) []Problem {
 	}
 	sort.SliceStable(ps, func(i, j int) bool { return ps[i].Error && !ps[j].Error })
 	return ps
+}
+
+// ClickHouseCluster is the cluster's name in the servers' remote_servers
+// that reasonr-deploy makes of several (compiler plan 0047, A10).
+const ClickHouseCluster = "reasonr"
+
+// clickhouse checks a cluster of ClickHouse servers: three at least, for
+// Keeper's quorum, and the engine's store naming it.
+func clickhouse(e *env.Environment, d *env.Dependency, config string, errf func(string, ...any)) {
+	n := max(d.Instances, 1)
+	if d.Placement == env.Systemd {
+		n = len(d.Hosts)
+		if n == 2 {
+			errf("dependencies.clickhouse: 2 hosts: one or at least 3, Keeper's quorum")
+		}
+	}
+	stores, err := needs.ClickHouseStores(config)
+	if err != nil {
+		return
+	}
+	names := make([]string, 0, len(stores))
+	for name := range stores {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	for _, name := range names {
+		switch c := stores[name]; {
+		case n > 1 && c != ClickHouseCluster:
+			errf("%s: stores.%s: ClickHouse is a cluster of %d servers: cluster: %s", rel(e, config), name, n, ClickHouseCluster)
+		case n == 1 && c != "":
+			errf("%s: stores.%s: cluster %s, but ClickHouse is one server", rel(e, config), name, c)
+		}
+	}
 }
 
 // pgMembers reports whether the engine reaches PostgreSQL by every member

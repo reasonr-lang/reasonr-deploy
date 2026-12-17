@@ -36,11 +36,13 @@ var refRe = regexp.MustCompile(`\$\{(connections|secrets)\.([A-Za-z0-9_-]+)\}`)
 var Ports = map[string]int{
 	"postgres": 5432,
 	"mongodb":  27017,
-	"kafka":    9092,
-	"vault":    8200,
-	"keycloak": 8180,
-	"s3":       9000,
-	"engine":   8080,
+	// ClickHouse's native protocol: not its 9000, the S3's on a shared host.
+	"clickhouse": 9010,
+	"kafka":      9092,
+	"vault":      8200,
+	"keycloak":   8180,
+	"s3":         9000,
+	"engine":     8080,
 }
 
 // Secret is a reference in secrets.yaml: the value comes from the
@@ -222,6 +224,28 @@ func Connection(e *env.Environment, part string) string {
 	// 0046, D4).
 	if d := e.Dependencies[part]; d != nil && part == "postgres" && d.Placement == env.Kubernetes && d.Instances > 1 {
 		return fmt.Sprintf("postgres-members:%d", Ports[part])
+	}
+	// ClickHouse of several servers: every one, the store takes the first
+	// that answers (compiler plan 0047, A10).
+	if d := e.Dependencies[part]; d != nil && part == "clickhouse" {
+		var members []string
+		switch {
+		case d.Placement == env.Kubernetes && d.Instances > 1:
+			for i := range d.Instances {
+				members = append(members, fmt.Sprintf("clickhouse-%d.clickhouse-members:9000", i))
+			}
+		case d.Placement == env.Compose && d.Instances > 1:
+			for i := range d.Instances {
+				members = append(members, fmt.Sprintf("clickhouse:%d", Ports[part]+i))
+			}
+		case d.Placement == env.Systemd && len(d.Hosts) > 1:
+			for i := range d.Hosts {
+				members = append(members, fmt.Sprintf("clickhouse-%d:%d", i+1, Ports[part]))
+			}
+		}
+		if len(members) > 0 {
+			return strings.Join(members, ",")
+		}
 	}
 	return fmt.Sprintf("%s:%d", part, Ports[part])
 }
@@ -657,7 +681,7 @@ func Ansible(e *env.Environment, out string) ([]string, error) {
 	// The playbook: Docker where a part runs in Compose, the dependencies,
 	// then Keycloak's realm and the engine, one host at a time.
 	// The S3 first: PostgreSQL archives its WAL there from its start.
-	order := []string{"s3", "postgres", "mongodb", "kafka", "vault", "keycloak"}
+	order := []string{"s3", "postgres", "mongodb", "clickhouse", "kafka", "vault", "keycloak"}
 	var plays []map[string]any
 	if e.Deploy == env.Systemd || hostedOnly {
 		plays = append(plays, map[string]any{

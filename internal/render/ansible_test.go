@@ -167,3 +167,50 @@ func TestBeside(t *testing.T) {
 		t.Errorf("the cutover not after the engine:\n%s", site)
 	}
 }
+
+// TestAnsibleClickHouse: the analytics store in Compose, its address and
+// password in the engine's environment (compiler plan 0047, A10).
+func TestAnsibleClickHouse(t *testing.T) {
+	e, err := env.Load("../check/testdata/platform", "analytics")
+	if err != nil {
+		t.Fatal(err)
+	}
+	out := t.TempDir()
+	if _, err := Ansible(e, out); err != nil {
+		t.Fatal(err)
+	}
+	read := func(f string) string {
+		data, err := os.ReadFile(filepath.Join(out, f))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(data)
+	}
+	vars := read("group_vars/all.yml")
+	for _, want := range []string{
+		"clickhouse: clickhouse:9010",
+		"REASONR_CLICKHOUSE_ADDR: '{{ reasonr_connections[''clickhouse''] }}'",
+		"REASONR_CLICKHOUSE_PASSWORD: '{{ reasonr_secrets[''clickhouse-password''] }}'",
+		"version: \"26.11\"",
+	} {
+		if !strings.Contains(vars, want) {
+			t.Errorf("no %q in the variables:\n%s", want, vars)
+		}
+	}
+	site := read("site.yml")
+	if i := strings.Index(site, "reasonr.platform.clickhouse"); i < 0 || i > strings.Index(site, "reasonr.platform.engine") {
+		t.Errorf("the clickhouse before the engine:\n%s", site)
+	}
+	// Three servers on the host, or on three hosts: the engine is given
+	// each.
+	e.Dependencies["clickhouse"].Instances = 3
+	if got := Connection(e, "clickhouse"); got != "clickhouse:9010,clickhouse:9011,clickhouse:9012" {
+		t.Errorf("Compose's servers: %s", got)
+	}
+	e.Dependencies["clickhouse"].Instances = 0
+	e.Dependencies["clickhouse"].Placement = env.Systemd
+	e.Dependencies["clickhouse"].Hosts = []string{"a", "b", "c"}
+	if got := Connection(e, "clickhouse"); got != "clickhouse-1:9010,clickhouse-2:9010,clickhouse-3:9010" {
+		t.Errorf("the hosts' servers: %s", got)
+	}
+}
