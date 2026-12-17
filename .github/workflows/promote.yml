@@ -6,7 +6,7 @@ name: promote
 # protects main with the checks). In a model's release workflow:
 #
 #   promote:
-#     uses: tycheg/reasonr-deploy/.github/workflows/promote.yml@v0.7.8
+#     uses: tycheg/reasonr-deploy/.github/workflows/promote.yml@v0.7.9
 #     with: { platform: https://github.com/acme/acme-platform, pin: MODEL, version: "${{ github.ref_name }}", auto-merge: true }
 #     secrets: { token: "${{ secrets.PLATFORM_TOKEN }}" }
 
