@@ -1,0 +1,16 @@
+# {{ ansible_managed }}
+apiVersion: 1
+datasources:
+  - {name: Prometheus, uid: prometheus, type: prometheus, access: proxy, url: "http://host.docker.internal:9090", isDefault: true}
+  - name: Logs
+    uid: logs
+    type: grafana-opensearch-datasource
+    access: proxy
+    url: http://opensearch:9200
+    jsonData: {database: "reasonr-logs-*", timeField: "@timestamp", flavor: opensearch, version: "3.0.0", logMessageField: body}
+  - name: Traces
+    uid: traces
+    type: grafana-opensearch-datasource
+    access: proxy
+    url: http://opensearch:9200
+    jsonData: {database: "reasonr-traces-*", timeField: "startTime", flavor: opensearch, version: "3.0.0"}

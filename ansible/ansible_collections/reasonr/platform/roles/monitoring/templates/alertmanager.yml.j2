@@ -1,0 +1,5 @@
+# {{ ansible_managed }}
+# No receiver: the alerts are shown in Alertmanager and Grafana. The
+# operator's receivers go in the environment's dependencies.monitoring.alerts.
+route: {receiver: none, group_by: [alertname, method, consumer, system], group_wait: 30s, repeat_interval: 4h}
+receivers: [{name: none}]

@@ -1,0 +1,70 @@
+# {{ ansible_managed }}
+# The monitoring stack (compiler plan 0048, §7). Prometheus runs in the
+# host's network: it finds the engine's containers by Docker's labels and
+# scrapes them at their own addresses, the processes without a published
+# port too.
+name: reasonr-monitoring
+services:
+  prometheus:
+    image: {{ monitoring_images.prometheus }}
+    restart: unless-stopped
+    network_mode: host
+    user: root   # Docker's socket, for the engine's containers
+    command: ["--config.file=/etc/prometheus/prometheus.yml", "--storage.tsdb.path=/prometheus",
+      "--storage.tsdb.retention.time={{ reasonr_monitoring.retention.metrics }}", "--web.enable-lifecycle", "--web.listen-address=:9090"]
+    volumes: ["./prometheus.yml:/etc/prometheus/prometheus.yml:ro", "./rules:/etc/prometheus/rules:ro",
+      "/var/run/docker.sock:/var/run/docker.sock:ro", "prometheus:/prometheus"]
+    healthcheck: {test: ["CMD", "wget", "-qO-", "http://127.0.0.1:9090/-/ready"], interval: 10s, retries: 30}
+  alertmanager:
+    image: {{ monitoring_images.alertmanager }}
+    restart: unless-stopped
+    command: ["--config.file=/etc/alertmanager/alertmanager.yml", "--storage.path=/alertmanager"]
+    volumes: ["./alertmanager.yml:/etc/alertmanager/alertmanager.yml:ro", "alertmanager:/alertmanager"]
+    ports: ["9093:9093"]
+    healthcheck: {test: ["CMD", "wget", "-qO-", "http://127.0.0.1:9093/-/ready"], interval: 10s, retries: 30}
+  opensearch:
+    image: {{ monitoring_images.opensearch }}
+    restart: unless-stopped
+    environment:
+      discovery.type: single-node
+      DISABLE_SECURITY_PLUGIN: "true"     # reached only from this host's stack
+      DISABLE_INSTALL_DEMO_CONFIG: "true"
+      OPENSEARCH_JAVA_OPTS: "-Xms{{ monitoring_heap }} -Xmx{{ monitoring_heap }}"
+    ulimits: {memlock: {soft: -1, hard: -1}, nofile: {soft: 65536, hard: 65536}}
+    volumes: ["opensearch:/usr/share/opensearch/data"]
+    ports: ["127.0.0.1:9200:9200"]
+    healthcheck: {test: ["CMD-SHELL", "curl -fs http://127.0.0.1:9200/_cluster/health?wait_for_status=yellow"], interval: 10s, retries: 60}
+  dashboards:
+    image: {{ monitoring_images.dashboards }}
+    restart: unless-stopped
+    environment:
+      OPENSEARCH_HOSTS: '["http://opensearch:9200"]'
+      DISABLE_SECURITY_DASHBOARDS_PLUGIN: "true"
+    ports: ["5601:5601"]
+    depends_on: {opensearch: {condition: service_healthy}}
+  collector:
+    image: {{ monitoring_images.collector }}
+    restart: unless-stopped
+    user: "0"   # Docker's logs of the engine's containers
+    command: ["--config=/etc/otelcol/config.yaml"]
+    volumes: ["./collector.yaml:/etc/otelcol/config.yaml:ro", "/var/lib/docker/containers:/var/lib/docker/containers:ro"]
+    ports: ["4318:4318"]
+    depends_on: {opensearch: {condition: service_healthy}}
+  grafana:
+    image: {{ monitoring_images.grafana }}
+    restart: unless-stopped
+    extra_hosts: ["host.docker.internal:host-gateway"]
+    environment:
+      GF_SECURITY_ADMIN_PASSWORD: "{{ reasonr_secrets['grafana-password'] | default('admin') }}"
+      GF_PLUGINS_PREINSTALL: grafana-opensearch-datasource
+      GF_DASHBOARDS_DEFAULT_HOME_DASHBOARD_PATH: /var/lib/grafana/dashboards/reasonr-environment.json
+    volumes: ["./grafana/datasources.yaml:/etc/grafana/provisioning/datasources/reasonr.yaml:ro",
+      "./grafana/providers.yaml:/etc/grafana/provisioning/dashboards/reasonr.yaml:ro",
+      "./dashboards:/var/lib/grafana/dashboards:ro", "grafana:/var/lib/grafana"]
+    ports: ["3000:3000"]
+    healthcheck: {test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:3000/api/health"], interval: 10s, retries: 30}
+volumes:
+  prometheus: {}
+  alertmanager: {}
+  opensearch: {}
+  grafana: {}

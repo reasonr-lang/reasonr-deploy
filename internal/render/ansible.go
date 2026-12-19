@@ -43,6 +43,8 @@ var Ports = map[string]int{
 	"keycloak":   8180,
 	"s3":         9000,
 	"engine":     8080,
+	// The monitoring's OpenTelemetry collector: the engine's traces by OTLP over HTTP.
+	"monitoring": 4318,
 }
 
 // Secret is a reference in secrets.yaml: the value comes from the
@@ -583,6 +585,9 @@ func Ansible(e *env.Environment, out string) ([]string, error) {
 		"config":      string(config),
 		"model":       e.Path(e.Artifact.Model),
 	}
+	if port := MetricsPort(config); port > 0 {
+		vars["reasonr_engine"].(map[string]any)["metrics_port"] = port
+	}
 	mods, err := Modules(e.Path(e.Artifact.Model))
 	if err != nil {
 		return nil, err
@@ -617,6 +622,9 @@ func Ansible(e *env.Environment, out string) ([]string, error) {
 		}
 		if len(realms) > 0 {
 			v["realms"] = realms
+		}
+		if name == "monitoring" {
+			monitoringVars(e, d, v)
 		}
 		vars["reasonr_"+name] = v
 	}
@@ -681,7 +689,7 @@ func Ansible(e *env.Environment, out string) ([]string, error) {
 	// The playbook: Docker where a part runs in Compose, the dependencies,
 	// then Keycloak's realm and the engine, one host at a time.
 	// The S3 first: PostgreSQL archives its WAL there from its start.
-	order := []string{"s3", "postgres", "mongodb", "clickhouse", "kafka", "vault", "keycloak"}
+	order := []string{"s3", "postgres", "mongodb", "clickhouse", "kafka", "vault", "keycloak", "monitoring"}
 	var plays []map[string]any
 	if e.Deploy == env.Systemd || hostedOnly {
 		plays = append(plays, map[string]any{
@@ -893,3 +901,59 @@ func patroniScope(e *env.Environment, cluster string) string {
 
 // etcdHosts are Patroni's consensus (env.EtcdHosts).
 func etcdHosts(e *env.Environment, pg []string) []string { return env.EtcdHosts(e, pg) }
+
+// monitoringVars are the monitoring's files and retention, and the engine's
+// processes on the other hosts it scrapes at their published ports (on its
+// own host it finds them by Docker's labels, or they are its targets on
+// Linux services).
+func monitoringVars(e *env.Environment, d *env.Dependency, v map[string]any) {
+	v["rules"] = e.Path(d.Rules)
+	if d.Dashboards != "" {
+		v["dashboards"] = e.Path(d.Dashboards)
+	}
+	if d.Alerts != "" {
+		v["alerts"] = e.Path(d.Alerts)
+	}
+	v["retention"] = map[string]any{"metrics": d.Retention.MetricsRetention(), "logs": d.Retention.LogsRetention(),
+		"traces": d.Retention.TracesRetention()}
+	var targets []string
+	config, _ := os.ReadFile(e.ConfigFile())
+	mp := MetricsPort(config)
+	for _, h := range e.Engine.Hosts {
+		if e.Deploy == env.Compose && slices.Contains(d.Hosts, h) {
+			continue
+		}
+		addr := e.Inventory.Hosts[h].Address
+		if mp > 0 {
+			targets = append(targets, fmt.Sprintf("%s:%d", addr, mp))
+			continue
+		}
+		for _, p := range Processes(e) {
+			if p.Port > 0 && (len(p.Hosts) == 0 || slices.Contains(p.Hosts, h)) && (e.Deploy == env.Systemd || p.API || p.State) {
+				targets = append(targets, fmt.Sprintf("%s:%d", addr, p.Port))
+			}
+		}
+	}
+	v["targets"] = targets
+}
+
+// MetricsPort is the port of the engine's own metrics listener
+// (telemetry.metrics.listen); 0 — the metrics are on its HTTP ingress.
+func MetricsPort(config []byte) int {
+	var c struct {
+		Telemetry struct {
+			Metrics struct {
+				Listen string `yaml:"listen"`
+			} `yaml:"metrics"`
+		} `yaml:"telemetry"`
+	}
+	if yaml.Unmarshal(config, &c) != nil {
+		return 0
+	}
+	l := c.Telemetry.Metrics.Listen
+	if i := strings.LastIndex(l, ":"); i >= 0 {
+		l = l[i+1:]
+	}
+	port, _ := strconv.Atoi(l)
+	return port
+}

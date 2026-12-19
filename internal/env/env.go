@@ -34,7 +34,7 @@ type Environment struct {
 	Deploy   string   `yaml:"deploy"`
 	Artifact Artifact `yaml:"artifact"`
 	Engine   Engine   `yaml:"engine"`
-	// Dependencies by name: postgres, mongodb, clickhouse, kafka, vault, keycloak, s3.
+	// Dependencies by name: postgres, mongodb, clickhouse, kafka, vault, keycloak, s3, monitoring.
 	Dependencies map[string]*Dependency `yaml:"dependencies"`
 	// Services are the product's own processes beside the engine: the
 	// integrations' image, by name.
@@ -194,6 +194,40 @@ type Dependency struct {
 	// PostgreSQL's hosts, then others up to three. A major update's new
 	// cluster takes the old one's: named here, they stay when from goes.
 	Etcd []string `yaml:"etcd"`
+	// The monitoring stack's (compiler plan 0048, §7): Rules is the
+	// Prometheus rule file reasonrd telemetry rules makes from the model,
+	// Dashboards the directory of reasonrd telemetry dashboards, Alerts
+	// Alertmanager's configuration (the operator's receivers; none — the
+	// alerts are only shown), relative to the platform.
+	Rules      string     `yaml:"rules"`
+	Dashboards string     `yaml:"dashboards"`
+	Alerts     string     `yaml:"alerts"`
+	Retention  *Retention `yaml:"retention"`
+}
+
+// Retention is how long the monitoring stack keeps what it collects.
+type Retention struct {
+	Metrics string `yaml:"metrics"` // Prometheus's, 15d by default
+	Logs    string `yaml:"logs"`    // OpenSearch's logs, 7d
+	Traces  string `yaml:"traces"`  // OpenSearch's traces, 3d
+}
+
+// MetricsRetention, LogsRetention, TracesRetention are the retentions with their defaults.
+func (r *Retention) MetricsRetention() string {
+	return pick(r, func(r *Retention) string { return r.Metrics }, "15d")
+}
+func (r *Retention) LogsRetention() string {
+	return pick(r, func(r *Retention) string { return r.Logs }, "7d")
+}
+func (r *Retention) TracesRetention() string {
+	return pick(r, func(r *Retention) string { return r.Traces }, "3d")
+}
+
+func pick(r *Retention, f func(*Retention) string, def string) string {
+	if r == nil || f(r) == "" {
+		return def
+	}
+	return f(r)
 }
 
 // From is the serving cluster of a major update.

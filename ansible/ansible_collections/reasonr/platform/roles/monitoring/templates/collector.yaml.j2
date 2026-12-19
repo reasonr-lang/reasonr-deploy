@@ -1,0 +1,34 @@
+# {{ ansible_managed }}
+# The engine's traces by OTLP and its logs from Docker's files, into
+# OpenSearch: an index a day for each (the retention deletes the old ones).
+receivers:
+  otlp:
+    protocols: {http: {endpoint: "0.0.0.0:4318"}}
+  filelog:
+    include: ["/var/lib/docker/containers/*/*-json.log"]
+    start_at: end
+    operators:
+      - {type: json_parser, parse_to: attributes, timestamp: {parse_from: attributes.time, layout_type: gotime, layout: "2006-01-02T15:04:05.999999999Z07:00"}}
+      - {type: move, from: attributes.log, to: body}
+      - {type: move, from: attributes.attrs.tag, to: resource["container.name"], if: 'attributes.attrs != nil and attributes.attrs.tag != nil'}
+      - {type: remove, field: attributes.attrs, if: 'attributes.attrs != nil'}
+      # The engine's own lines are JSON: their fields become the record's.
+      - {type: json_parser, parse_from: body, parse_to: attributes, if: 'body matches "^\\s*\\{"', severity: {parse_from: attributes.level}}
+processors:
+  batch: {timeout: 2s}
+  filter/engine:
+    logs:
+      log_record: ['resource.attributes["container.name"] == nil']
+exporters:
+  opensearch/logs:
+    http: {endpoint: "http://opensearch:9200"}
+    logs_index: reasonr-logs
+    logs_index_time_format: "yyyy.MM.dd"
+  opensearch/traces:
+    http: {endpoint: "http://opensearch:9200"}
+    traces_index: reasonr-traces
+    traces_index_time_format: "yyyy.MM.dd"
+service:
+  pipelines:
+    traces: {receivers: [otlp], processors: [batch], exporters: [opensearch/traces]}
+    logs: {receivers: [filelog, otlp], processors: [filter/engine, batch], exporters: [opensearch/logs]}

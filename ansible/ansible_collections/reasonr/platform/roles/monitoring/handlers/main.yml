@@ -1,0 +1,13 @@
+---
+- name: reload prometheus
+  ansible.builtin.uri:
+    url: http://127.0.0.1:9090/-/reload
+    method: POST
+  failed_when: false
+
+- name: restart alertmanager
+  ansible.builtin.command: docker compose restart alertmanager
+  args:
+    chdir: "{{ monitoring_dir }}"
+  become: true
+  failed_when: false

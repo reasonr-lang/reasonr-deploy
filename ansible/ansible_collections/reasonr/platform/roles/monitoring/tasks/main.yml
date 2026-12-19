@@ -1,0 +1,9 @@
+---
+# The monitoring stack (compiler plan 0048, §7): Prometheus with the rules
+# made from the model (the percentiles, the alerts), Alertmanager with the
+# operator's receivers, Grafana with the dashboards made from the model,
+# OpenSearch keeping the logs and the traces with OpenSearch Dashboards,
+# and an OpenTelemetry collector that takes the engine's traces by OTLP and
+# its logs from Docker's or journald's.
+- name: The monitoring by its mode
+  ansible.builtin.include_tasks: "{{ reasonr_monitoring.mode | default('compose') }}.yml"

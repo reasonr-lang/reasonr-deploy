@@ -1,0 +1,28 @@
+---
+# OpenSearch keeps an index a day for the logs and for the traces; its
+# index management deletes the days past their retention.
+- name: The retention policies
+  ansible.builtin.uri:
+    url: "http://127.0.0.1:9200/_plugins/_ism/policies/{{ item.name }}"
+    method: PUT
+    body_format: json
+    status_code: [200, 201, 409]
+    body:
+      policy:
+        description: "{{ item.name }}: deleted after {{ item.age }}"
+        default_state: hot
+        states:
+          - name: hot
+            actions: []
+            transitions: [{state_name: delete, conditions: {min_index_age: "{{ item.age }}"}}]
+          - name: delete
+            actions: [{delete: {}}]
+            transitions: []
+        ism_template: [{index_patterns: ["{{ item.name }}-*"], priority: 100}]
+  loop:
+    - {name: reasonr-logs, age: "{{ reasonr_monitoring.retention.logs }}"}
+    - {name: reasonr-traces, age: "{{ reasonr_monitoring.retention.traces }}"}
+  register: monitoring_ism
+  retries: 30
+  delay: 5
+  until: monitoring_ism.status in [200, 201, 409]

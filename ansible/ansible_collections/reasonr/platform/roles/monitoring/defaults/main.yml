@@ -1,0 +1,12 @@
+---
+# The parts of the monitoring stack, pinned together (its version 1,
+# compiler plan 0048, §7).
+monitoring_images:
+  prometheus: prom/prometheus:v3.17.0
+  alertmanager: prom/alertmanager:v0.35.1
+  grafana: grafana/grafana:13.2.8
+  opensearch: opensearchproject/opensearch:3.10.1
+  dashboards: opensearchproject/opensearch-dashboards:3.10.0
+  collector: otel/opentelemetry-collector-contrib:0.167.0
+monitoring_heap: 512m   # OpenSearch's
+monitoring_dir: /opt/reasonr/monitoring
