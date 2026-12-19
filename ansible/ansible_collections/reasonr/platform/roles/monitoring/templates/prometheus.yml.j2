@@ -2,10 +2,11 @@
 global:
   scrape_interval: 15s
   evaluation_interval: 15s
-rule_files: ["/etc/prometheus/rules/*.yaml"]
+rule_files: ["{{ monitoring_dir ~ '/rules' if monitoring_systemd | default(false) else '/etc/prometheus/rules' }}/*.yaml"]
 alerting:
   alertmanagers: [{static_configs: [{targets: ["127.0.0.1:9093"]}]}]
 scrape_configs:
+{% if not (monitoring_systemd | default(false)) %}
   # The engine's processes on this host: Docker's labels name them and
   # the port of their metrics.
   - job_name: reasonr
@@ -15,6 +16,7 @@ scrape_configs:
       - {source_labels: [__meta_docker_network_ip, __meta_docker_container_label_reasonr_metrics], separator: ":", target_label: __address__}
       - {source_labels: [__meta_docker_container_label_com_docker_compose_service], target_label: process}
       - {source_labels: [__meta_docker_container_name], regex: "/(.*)", target_label: instance}
+{% endif %}
 {% if reasonr_monitoring.targets | default([]) %}
   # The engine's processes on the other hosts, at their published ports.
   - job_name: reasonr-hosts

@@ -11,3 +11,13 @@
     chdir: "{{ monitoring_dir }}"
   become: true
   failed_when: false
+
+- name: restart monitoring
+  ansible.builtin.systemd_service:
+    name: "reasonr-monitoring-{{ item.name }}"
+    state: restarted
+    daemon_reload: true
+  loop: "{{ monitoring_units }}"
+  loop_control: {label: "{{ item.name }}"}
+  when: reasonr_monitoring.mode | default('compose') == 'systemd'
+  become: true

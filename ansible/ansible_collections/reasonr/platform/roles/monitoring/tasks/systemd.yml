@@ -1,0 +1,158 @@
+---
+# The stack as Linux services: each part from its release archive under
+# /opt/reasonr/monitoring/<part>, a unit each, run by the user reasonr-mon;
+# Prometheus scrapes the engine's processes on their hosts, the collector
+# reads the engine's units from journald.
+- name: The monitoring's user
+  ansible.builtin.user:
+    name: reasonr-mon
+    system: true
+    groups: [systemd-journal]
+    append: true
+    create_home: false
+    shell: /usr/sbin/nologin
+  become: true
+
+- name: The kernel's map count for OpenSearch
+  ansible.posix.sysctl:
+    name: vm.max_map_count
+    value: "262144"
+    sysctl_set: true
+  become: true
+
+- name: The parts' directories
+  ansible.builtin.file:
+    path: "{{ monitoring_dir }}/{{ item }}"
+    state: directory
+    owner: reasonr-mon
+    mode: "0755"
+  loop: [., rules, dashboards, data, data/prometheus, data/alertmanager, data/grafana, data/opensearch, grafana, prometheus, alertmanager, opensearch, dashboards-app, collector, grafana-app]
+  become: true
+
+- name: The parts unpacked, each once by its version
+  ansible.builtin.unarchive:
+    src: "{{ monitoring_archives[item.key] }}"
+    dest: "{{ monitoring_dir }}/{{ item.dir }}"
+    remote_src: true
+    extra_opts: ["--strip-components={{ 0 if item.key == 'collector' else 1 }}"]
+    owner: reasonr-mon
+    creates: "{{ monitoring_dir }}/{{ item.dir }}/.{{ monitoring_versions[item.key] }}"
+  loop:
+    - {key: prometheus, dir: prometheus}
+    - {key: alertmanager, dir: alertmanager}
+    - {key: grafana, dir: grafana-app}
+    - {key: opensearch, dir: opensearch}
+    - {key: dashboards, dir: dashboards-app}
+    - {key: collector, dir: collector}
+  register: monitoring_unpacked
+  become: true
+
+- name: Their versions marked
+  ansible.builtin.copy:
+    content: ""
+    dest: "{{ monitoring_dir }}/{{ item.item.dir }}/.{{ monitoring_versions[item.item.key] }}"
+    mode: "0644"
+  loop: "{{ monitoring_unpacked.results }}"
+  loop_control: {label: "{{ item.item.key }}"}
+  become: true
+
+- name: Grafana's OpenSearch plugin
+  ansible.builtin.command:
+    cmd: "{{ monitoring_dir }}/grafana-app/bin/grafana cli --pluginsDir {{ monitoring_dir }}/data/grafana/plugins plugins install grafana-opensearch-datasource"
+    creates: "{{ monitoring_dir }}/data/grafana/plugins/grafana-opensearch-datasource"
+  become: true
+  become_user: reasonr-mon
+
+- name: The rules made from the model
+  ansible.builtin.copy:
+    src: "{{ reasonr_monitoring.rules }}"
+    dest: "{{ monitoring_dir }}/rules/reasonr.yaml"
+    mode: "0644"
+  become: true
+  notify: restart monitoring
+
+- name: The dashboards made from the model
+  ansible.builtin.copy:
+    src: "{{ reasonr_monitoring.dashboards }}/"
+    dest: "{{ monitoring_dir }}/dashboards/"
+    mode: "0644"
+  when: reasonr_monitoring.dashboards | default('') != ''
+  become: true
+
+- name: Alertmanager's configuration, the operator's
+  ansible.builtin.copy:
+    src: "{{ reasonr_monitoring.alerts }}"
+    dest: "{{ monitoring_dir }}/alertmanager.yml"
+    mode: "0644"
+  when: reasonr_monitoring.alerts | default('') != ''
+  become: true
+  notify: restart monitoring
+
+- name: Alertmanager's configuration without receivers
+  ansible.builtin.template:
+    src: alertmanager.yml.j2
+    dest: "{{ monitoring_dir }}/alertmanager.yml"
+    mode: "0644"
+  when: reasonr_monitoring.alerts | default('') == ''
+  become: true
+  notify: restart monitoring
+
+- name: The configurations
+  ansible.builtin.template:
+    src: "{{ item.src }}"
+    dest: "{{ monitoring_dir }}/{{ item.dest }}"
+    mode: "0644"
+  loop:
+    - {src: prometheus.yml.j2, dest: prometheus.yml}
+    - {src: collector-journald.yaml.j2, dest: collector.yaml}
+    - {src: datasources.yaml.j2, dest: grafana/datasources.yaml}
+    - {src: providers.yaml.j2, dest: grafana/providers.yaml}
+    - {src: opensearch.yml.j2, dest: opensearch/config/opensearch.yml}
+    - {src: osdashboards.yml.j2, dest: dashboards-app/config/opensearch_dashboards.yml}
+  vars:
+    monitoring_systemd: true
+  become: true
+  notify: restart monitoring
+
+- name: Grafana's provisioning in place
+  ansible.builtin.file:
+    path: "{{ monitoring_dir }}/grafana-app/conf/provisioning/{{ item.dir }}/reasonr.yaml"
+    src: "{{ monitoring_dir }}/grafana/{{ item.file }}"
+    state: link
+    force: true
+  loop: [{dir: datasources, file: datasources.yaml}, {dir: dashboards, file: providers.yaml}]
+  become: true
+
+- name: The units
+  ansible.builtin.template:
+    src: monitoring.service.j2
+    dest: "/etc/systemd/system/reasonr-monitoring-{{ item.name }}.service"
+    mode: "0644"
+  loop: "{{ monitoring_units }}"
+  loop_control: {label: "{{ item.name }}"}
+  become: true
+  notify: restart monitoring
+
+- name: Running
+  ansible.builtin.systemd_service:
+    name: "reasonr-monitoring-{{ item.name }}"
+    state: started
+    enabled: true
+    daemon_reload: true
+  loop: "{{ monitoring_units }}"
+  loop_control: {label: "{{ item.name }}"}
+  become: true
+
+- name: Flush the restarts
+  ansible.builtin.meta: flush_handlers
+
+- name: OpenSearch answers
+  ansible.builtin.uri:
+    url: http://127.0.0.1:9200/_cluster/health
+  register: monitoring_os
+  retries: 60
+  delay: 5
+  until: monitoring_os.status == 200
+
+- name: The logs' and the traces' retention
+  ansible.builtin.include_tasks: retention.yml

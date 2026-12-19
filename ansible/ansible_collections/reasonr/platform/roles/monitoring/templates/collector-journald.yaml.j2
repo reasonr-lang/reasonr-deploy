@@ -1,0 +1,38 @@
+# {{ ansible_managed }}
+# The engine's traces by OTLP and its units' logs from journald, into
+# OpenSearch: an index a day for each (the retention deletes the old ones).
+receivers:
+  otlp:
+    protocols: {http: {endpoint: "0.0.0.0:4318"}}
+  journald:
+    units: ["reasonr-engine*"]
+    start_at: end
+    operators:
+      - type: move
+        from: body._SYSTEMD_UNIT
+        to: resource["service.name"]
+      - type: move
+        from: body.MESSAGE
+        to: body
+      # The engine's own lines are JSON: their fields become the record's.
+      - type: json_parser
+        parse_from: body
+        parse_to: attributes
+        if: 'body matches "^\\s*\\{"'
+        severity:
+          parse_from: attributes.level
+processors:
+  batch: {timeout: 2s}
+exporters:
+  opensearch/logs:
+    http: {endpoint: "http://127.0.0.1:9200"}
+    logs_index: reasonr-logs
+    logs_index_time_format: "yyyy.MM.dd"
+  opensearch/traces:
+    http: {endpoint: "http://127.0.0.1:9200"}
+    traces_index: reasonr-traces
+    traces_index_time_format: "yyyy.MM.dd"
+service:
+  pipelines:
+    traces: {receivers: [otlp], processors: [batch], exporters: [opensearch/traces]}
+    logs: {receivers: [journald, otlp], processors: [batch], exporters: [opensearch/logs]}

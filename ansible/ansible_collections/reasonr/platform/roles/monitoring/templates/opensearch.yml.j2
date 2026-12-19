@@ -1,0 +1,6 @@
+# {{ ansible_managed }}
+cluster.name: reasonr-monitoring
+discovery.type: single-node
+network.host: 127.0.0.1
+path.data: {{ monitoring_dir }}/data/opensearch
+plugins.security.disabled: true
