@@ -46,6 +46,8 @@ engine:
   after: [[cluster, upgrade]]       # each with --config and --model
 ```
 
+**Gateways** (compiler plan 0049): `engine.roles: {api: 2, gateway: 2, "timers,dispatch": 1}` runs the `gateway` role apart — processes that hold the WebSockets and the live queries and serve the reads, and forward the writes to the engine (`REASONR_GATEWAY_API=http://engine:8080`). In Kubernetes their Service is `engine-gateway`; in Compose and on Linux services each listens at a port of its own. Point the clients' ingress at the gateways, and give the environment a notification hub every instance reads (`notifications.hub`: `postgres` or `kafka`).
+
 In the Compose way every container resolves the dependencies by their names (`postgres`, `vault`, `keycloak`, `s3`) and the environment's domains through `extra_hosts`, so an environment's `engine.yaml` names them the same on any host.
 
 ## Applying
