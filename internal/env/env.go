@@ -76,6 +76,13 @@ func APIPorts(count int) []int {
 	return ports
 }
 
+// Gateway reports whether a role is a gateway's (compiler plan 0049): it
+// serves the reads and the live queries and forwards its writes to the api
+// role.
+func Gateway(role string) bool {
+	return !Serves(role) && slices.Contains(strings.Split(role, ","), "gateway")
+}
+
 // Serves reports whether a role (its names joined by commas, or "" — all)
 // serves the API.
 func Serves(role string) bool {

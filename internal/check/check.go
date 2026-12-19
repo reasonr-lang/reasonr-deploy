@@ -280,8 +280,8 @@ func Environment(e *env.Environment, manifest string) []Problem {
 			errf("engine.roles.%s: at least one process", role)
 		}
 		for _, r := range strings.Split(role, ",") {
-			if _, state := e.Engine.State[role]; r != "" && !state && !contains([]string{"api", "timers", "dispatch"}, strings.TrimSpace(r)) {
-				errf("engine.roles: %q is not a role: api, timers, dispatch, or one of engine.state", r)
+			if _, state := e.Engine.State[role]; r != "" && !state && !contains([]string{"api", "gateway", "timers", "dispatch"}, strings.TrimSpace(r)) {
+				errf("engine.roles: %q is not a role: api, gateway, timers, dispatch, or one of engine.state", r)
 			}
 		}
 	}

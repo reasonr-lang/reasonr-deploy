@@ -381,6 +381,14 @@ func Processes(e *env.Environment) []Process {
 		}
 		for j := at; j < len(out); j++ {
 			out[j].Hosts, out[j].Env = e.Engine.Hosts, role(key)
+			if env.Gateway(r) {
+				// A gateway (compiler plan 0049) serves the API at its own
+				// port and forwards its writes to the engine's.
+				if out[j].Env == nil {
+					out[j].Env = map[string]string{}
+				}
+				out[j].Env["REASONR_GATEWAY_API"] = fmt.Sprintf("http://engine:%d", Ports["engine"])
+			}
 		}
 	}
 	return out

@@ -214,3 +214,38 @@ func TestAnsibleClickHouse(t *testing.T) {
 		t.Errorf("the hosts' servers: %s", got)
 	}
 }
+
+// TestGateway: a gateway (compiler plan 0049) is a process of its own,
+// serving the API at its port and forwarding its writes to the engine's;
+// in Kubernetes its Deployment's pods get the address and a Service.
+func TestGateway(t *testing.T) {
+	e, err := env.Load("../check/testdata/platform", "staging")
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.Engine.Roles = map[string]int{"api": 1, "gateway": 2, "timers,dispatch": 1}
+	var gw *Process
+	for _, p := range Processes(e) {
+		if p.Roles == "gateway" {
+			gw = &p
+		}
+	}
+	if gw == nil || gw.API || gw.Replicas != 2 || gw.Env["REASONR_GATEWAY_API"] != "http://engine:8080" {
+		t.Fatalf("the gateway's process: %+v", gw)
+	}
+	k, err := env.Load("../check/testdata/platform", "staging-k8s")
+	if err != nil {
+		t.Fatal(err)
+	}
+	k.Engine.Roles = map[string]int{"api": 1, "gateway": 2}
+	out := t.TempDir()
+	if _, err := Kubernetes(k, out, GitOps{Repo: "https://git.example.com/acme/gitops", Path: "k8s"}); err != nil {
+		t.Fatal(err)
+	}
+	got, _ := os.ReadFile(filepath.Join(out, "env/40-engine.yaml"))
+	for _, w := range []string{"name: engine-gateway", "REASONR_GATEWAY_API", "value: http://engine:8080", "role: gateway"} {
+		if !strings.Contains(string(got), w) {
+			t.Errorf("the engine's manifests: no %q", w)
+		}
+	}
+}
