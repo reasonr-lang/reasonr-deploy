@@ -8,17 +8,36 @@ receivers:
     include: ["/var/lib/docker/containers/*/*-json.log"]
     start_at: end
     operators:
-      - {type: json_parser, parse_to: attributes, timestamp: {parse_from: attributes.time, layout_type: gotime, layout: "2006-01-02T15:04:05.999999999Z07:00"}}
-      - {type: move, from: attributes.log, to: body}
-      - {type: move, from: attributes.attrs.tag, to: resource["container.name"], if: 'attributes.attrs != nil and attributes.attrs.tag != nil'}
-      - {type: remove, field: attributes.attrs, if: 'attributes.attrs != nil'}
+      - type: json_parser
+        parse_to: attributes
+        timestamp:
+          parse_from: attributes.time
+          layout_type: gotime
+          layout: "2006-01-02T15:04:05.999999999Z07:00"
+      - type: move
+        from: attributes.log
+        to: body
+      # The engine's containers log with their Compose service (the json-file
+      # driver's labels option): the service names the process.
+      - type: move
+        from: attributes.attrs["com.docker.compose.service"]
+        to: resource["service.name"]
+        if: 'attributes.attrs != nil and attributes.attrs["com.docker.compose.service"] != nil'
+      - type: remove
+        field: attributes.attrs
+        if: 'attributes.attrs != nil'
       # The engine's own lines are JSON: their fields become the record's.
-      - {type: json_parser, parse_from: body, parse_to: attributes, if: 'body matches "^\\s*\\{"', severity: {parse_from: attributes.level}}
+      - type: json_parser
+        parse_from: body
+        parse_to: attributes
+        if: 'body matches "^\\s*\\{"'
+        severity:
+          parse_from: attributes.level
 processors:
   batch: {timeout: 2s}
   filter/engine:
     logs:
-      log_record: ['resource.attributes["container.name"] == nil']
+      log_record: ['resource.attributes["service.name"] == nil']
 exporters:
   opensearch/logs:
     http: {endpoint: "http://opensearch:9200"}

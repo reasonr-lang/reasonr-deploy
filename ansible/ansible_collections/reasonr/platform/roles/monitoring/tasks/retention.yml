@@ -1,6 +1,17 @@
 ---
 # OpenSearch keeps an index a day for the logs and for the traces; its
 # index management deletes the days past their retention.
+- name: One copy of each index on a single node
+  ansible.builtin.uri:
+    url: http://127.0.0.1:9200/_index_template/reasonr
+    method: PUT
+    body_format: json
+    body: {index_patterns: ["reasonr-logs-*", "reasonr-traces-*"], priority: 100, template: {settings: {number_of_replicas: 0}}}
+  register: monitoring_template
+  retries: 30
+  delay: 5
+  until: monitoring_template.status == 200
+
 - name: The retention policies
   ansible.builtin.uri:
     url: "http://127.0.0.1:9200/_plugins/_ism/policies/{{ item.name }}"
