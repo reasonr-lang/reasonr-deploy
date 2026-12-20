@@ -534,7 +534,7 @@ func TestKubernetesPresidio(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, want := range []string{"kind: Deployment", "mcr.microsoft.com/presidio-analyzer:2.2", "replicas: 2", "path: /health", "kind: Service", "port: 3000"} {
+	for _, want := range []string{"kind: Deployment", "mcr.microsoft.com/presidio-analyzer:2.2", "replicas: 2", "path: /health", "kind: Service", "port: 5002"} {
 		if !strings.Contains(string(data), want) {
 			t.Errorf("no %q in the presidio:\n%s", want, data)
 		}

@@ -269,7 +269,7 @@ func TestAnsiblePresidio(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, want := range []string{"presidio: presidio:3000", "instances: 2"} {
+	for _, want := range []string{"presidio: presidio:5002", "instances: 2"} {
 		if !strings.Contains(string(vars), want) {
 			t.Errorf("no %q in the variables:\n%s", want, vars)
 		}

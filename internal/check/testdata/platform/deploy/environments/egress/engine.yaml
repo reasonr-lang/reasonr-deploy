@@ -11,4 +11,4 @@ auth:
 # scans the free text inside the perimeter.
 egress:
   mode: mask
-  recognizer: {type: presidio, url: "http://presidio:3000", languages: [en, de]}
+  recognizer: {type: presidio, url: "http://presidio:5002", languages: [en, de]}

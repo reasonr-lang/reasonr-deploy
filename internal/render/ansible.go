@@ -46,7 +46,7 @@ var Ports = map[string]int{
 	// The monitoring's OpenTelemetry collector: the engine's traces by OTLP over HTTP.
 	"monitoring": 4318,
 	// Presidio's analyzer (compiler plan 0054): POST /analyze.
-	"presidio": 3000,
+	"presidio": 5002, // the analyzer listens on 3000 in its image; 3000 is Grafana's on a monitoring host
 }
 
 // Secret is a reference in secrets.yaml: the value comes from the

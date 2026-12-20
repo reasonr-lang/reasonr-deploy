@@ -4,10 +4,9 @@
 # the languages, the REST API of its image (files/analyzer.py).
 - name: Python's virtual environments
   ansible.builtin.package:
-    name: ["python3-venv", "python3-pip"]
+    name: "{{ ['python3-venv', 'python3-pip'] if ansible_os_family == 'Debian' else ['python3-pip'] }}"
     state: present
   become: true
-  when: ansible_os_family == 'Debian'
 
 - name: Presidio's user
   ansible.builtin.user:
@@ -26,7 +25,9 @@
   notify: Presidio restarted
 
 - name: The languages' models
-  ansible.builtin.command: /opt/presidio/bin/python -m spacy download {{ {'en': 'en_core_web_lg', 'de': 'de_core_news_lg', 'es': 'es_core_news_lg', 'fr': 'fr_core_news_lg'}[item] }}
+  ansible.builtin.command: "/opt/presidio/bin/python -m spacy download {{ presidio_models[item] }}"
+  vars:
+    presidio_models: {en: en_core_web_lg, de: de_core_news_lg, es: es_core_news_lg, fr: fr_core_news_lg}
   loop: "{{ reasonr_presidio.languages | default(['en']) }}"
   args:
     creates: "/opt/presidio/.model-{{ item }}"
@@ -59,7 +60,7 @@
 
       [Service]
       User=presidio
-      Environment=PORT=3000
+      Environment=PORT=5002
       Environment=PRESIDIO_LANGUAGES={{ reasonr_presidio.languages | default(['en']) | join(',') }}
       ExecStart=/opt/presidio/bin/python /opt/presidio/analyzer.py
       Restart=always

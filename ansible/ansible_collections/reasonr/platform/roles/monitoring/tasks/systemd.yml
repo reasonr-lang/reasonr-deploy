@@ -13,6 +13,15 @@
     shell: /usr/sbin/nologin
   become: true
 
+- name: Cockpit's socket off, which takes Prometheus's port 9090 on Rocky Linux
+  ansible.builtin.systemd_service:
+    name: cockpit.socket
+    state: stopped
+    enabled: false
+  become: true
+  failed_when: false
+  when: ansible_os_family == 'RedHat'
+
 - name: The kernel's map count for OpenSearch
   ansible.posix.sysctl:
     name: vm.max_map_count
@@ -58,7 +67,7 @@
 
 - name: Grafana's OpenSearch plugin
   ansible.builtin.command:
-    cmd: "{{ monitoring_dir }}/grafana-app/bin/grafana cli --pluginsDir {{ monitoring_dir }}/data/grafana/plugins plugins install grafana-opensearch-datasource"
+    cmd: "{{ monitoring_dir }}/grafana-app/bin/grafana cli --homepath {{ monitoring_dir }}/grafana-app --pluginsDir {{ monitoring_dir }}/data/grafana/plugins plugins install grafana-opensearch-datasource"
     creates: "{{ monitoring_dir }}/data/grafana/plugins/grafana-opensearch-datasource"
   become: true
   become_user: reasonr-mon

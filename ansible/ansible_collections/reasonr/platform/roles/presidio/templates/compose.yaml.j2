@@ -10,7 +10,7 @@ name: reasonr-presidio
     environment:
       PORT: "3000"
 {% if n == 1 %}
-    ports: ["3000:3000"]
+    ports: ["5002:3000"]
 {% endif %}
     healthcheck: {test: ["CMD-SHELL", "python -c \"import urllib.request; urllib.request.urlopen('http://127.0.0.1:3000/health')\""], interval: 5s, retries: 120}
 {% endmacro %}
@@ -22,7 +22,7 @@ services:
   proxy:
     image: haproxy:{{ reasonr_proxy_version | default('3.2') }}
     restart: unless-stopped
-    ports: ["3000:3000"]
+    ports: ["5002:3000"]
     volumes: ["./proxy:/usr/local/etc/haproxy:ro"]
 {% else %}
 {{ presidio('presidio') }}
