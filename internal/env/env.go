@@ -105,9 +105,9 @@ type Artifact struct {
 	// Entrypoint is the engine's binary in the archive (the image's
 	// entry point); /reasonrd by default.
 	Entrypoint string `yaml:"entrypoint"`
-	// Model is the model's sources the engine compiles at start, until it
-	// starts from a built program (roadmap item 34.1); relative to the
-	// platform.
+	// Model is the model's sources, relative to the platform: the engine's
+	// image holds their program (reasonr build -o), or the sources when
+	// the tenants use several models.
 	Model string `yaml:"model"`
 	// Files are images saved by docker save, loaded on the hosts where no
 	// registry is reached (a local virtual machine); relative to the

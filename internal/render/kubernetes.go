@@ -5,6 +5,7 @@ import (
 	"encoding/hex"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"sort"
@@ -515,7 +516,7 @@ func Kubernetes(e *env.Environment, out string, g GitOps) ([]string, error) {
 	}
 	container := func(args ...string) map[string]any {
 		return map[string]any{"name": "engine", "image": image, "imagePullPolicy": "IfNotPresent",
-			"args": append(args, "--config", "/etc/reasonr/engine.yaml", "--model", "/model"), "env": envs,
+			"args": append(args, "--config", "/etc/reasonr/engine.yaml", "--model", imageModel(config)), "env": envs,
 			"volumeMounts": []any{map[string]any{"name": "config", "mountPath": "/etc/reasonr"}}}
 	}
 	volumes := []any{map[string]any{"name": "config", "configMap": map[string]any{"name": "engine"}}}
@@ -692,11 +693,11 @@ func Kubernetes(e *env.Environment, out string, g GitOps) ([]string, error) {
 		}
 	}
 
-	// The image the engine runs: the artifact's with the model and its
-	// modules, until the engine starts from a built program (roadmap item
-	// 33.1); reasonr-deploy image builds it.
+	// The image the engine runs: the artifact's with the model's program
+	// (or, with tenants of several models, the model and its modules);
+	// reasonr-deploy image builds it.
 	if e.Artifact.Model != "" {
-		df, err := appDockerfile(e)
+		df, err := appDockerfile(e, config)
 		if err != nil {
 			return nil, err
 		}
@@ -786,14 +787,70 @@ func secretRef(name string) map[string]any {
 	return map[string]any{"secretKeyRef": map[string]any{"name": "reasonr-secrets", "key": name}}
 }
 
-// appDockerfile is the engine image's build: the artifact's image, the
-// model in /model, module i of reasonr.yaml in /modules/i (REASONR_MODULES).
-func appDockerfile(e *env.Environment) (string, error) {
+// imageExtension is the model every tenant of the engine's configuration
+// uses (tenants: {t: {extension: …}}), "" — the base; one is false when
+// they use several. A model's program (reasonr build -o) holds one.
+func imageExtension(config []byte) (ext string, one bool) {
+	var c struct {
+		Tenants map[string]struct {
+			Extension string `yaml:"extension"`
+		} `yaml:"tenants"`
+	}
+	_ = yaml.Unmarshal(config, &c)
+	exts := map[string]bool{}
+	for _, t := range c.Tenants {
+		exts[t.Extension] = true
+		ext = t.Extension
+	}
+	if len(exts) > 1 {
+		return "", false
+	}
+	return ext, true
+}
+
+// imageModel is where the engine's image holds the model: its program
+// /model.rrm when the tenants use one model, its sources /model otherwise.
+func imageModel(config []byte) string {
+	if _, one := imageExtension(config); one {
+		return "/model.rrm"
+	}
+	return "/model"
+}
+
+// BuildProgram writes the program of the model in dir with extension ext
+// ("" — the base) to file out: reasonr build -o, with the reasonr of
+// $REASONR or of PATH, in the model's project.
+var BuildProgram = func(dir, ext, out string) error {
+	out, err := filepath.Abs(out)
+	if err != nil {
+		return err
+	}
+	args := []string{"build", "-o", out}
+	if ext != "" {
+		args = append(args, "--extension", ext)
+	}
+	cmd := exec.Command(cmpOr(os.Getenv("REASONR"), "reasonr"), append(args, filepath.Base(dir))...)
+	cmd.Dir = filepath.Dir(dir)
+	if b, err := cmd.CombinedOutput(); err != nil {
+		return fmt.Errorf("reasonr build: %v\n%s", err, b)
+	}
+	return nil
+}
+
+// appDockerfile is the engine image's build: the artifact's image and the
+// model's program in /model.rrm; with tenants of several models, the
+// model's sources in /model and module i of reasonr.yaml in /modules/i
+// (REASONR_MODULES).
+func appDockerfile(e *env.Environment, config []byte) (string, error) {
+	var b strings.Builder
+	if _, one := imageExtension(config); one {
+		fmt.Fprintf(&b, "# The engine's image of %s: %s with the model's program (reasonr-deploy image).\nFROM %s\nCOPY model.rrm /model.rrm\n", e.Name, e.Artifact.Image, e.Artifact.Image)
+		return b.String(), nil
+	}
 	mods, err := Modules(filepath.Join(e.Root, e.Artifact.Model))
 	if err != nil {
 		return "", err
 	}
-	var b strings.Builder
 	fmt.Fprintf(&b, "# The engine's image of %s: %s with the model and its modules (reasonr-deploy image).\nFROM %s\nCOPY model /model\n", e.Name, e.Artifact.Image, e.Artifact.Image)
 	var list []string
 	for i, m := range mods {
@@ -806,19 +863,34 @@ func appDockerfile(e *env.Environment) (string, error) {
 	return b.String(), nil
 }
 
-// AppContext puts the engine image's build into dir: its Dockerfile, the
-// model (with its reasonr.yaml) and its modules.
+// AppContext puts the engine image's build into dir: its Dockerfile and
+// the model's program — or, with tenants of several models, the model
+// (with its reasonr.yaml) and its modules. A program starts the engine at
+// once, and the image carries no sources.
 func AppContext(e *env.Environment, dir string) error {
-	df, err := appDockerfile(e)
+	config, err := os.ReadFile(e.ConfigFile())
+	if err != nil {
+		return err
+	}
+	df, err := appDockerfile(e, config)
 	if err != nil {
 		return err
 	}
 	model := filepath.Join(e.Root, e.Artifact.Model)
-	mods, err := Modules(model)
-	if err != nil {
+	if err := os.RemoveAll(dir); err != nil {
 		return err
 	}
-	if err := os.RemoveAll(dir); err != nil {
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return err
+	}
+	if ext, one := imageExtension(config); one {
+		if err := BuildProgram(model, ext, filepath.Join(dir, "model.rrm")); err != nil {
+			return err
+		}
+		return os.WriteFile(filepath.Join(dir, "Dockerfile"), []byte(df), 0o644)
+	}
+	mods, err := Modules(model)
+	if err != nil {
 		return err
 	}
 	if err := copyDir(model, filepath.Join(dir, "model")); err != nil {
