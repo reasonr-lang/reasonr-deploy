@@ -50,3 +50,24 @@ reasonr-compat:
     - git fetch -q --tags origin
     - if [ -n "${CI_MERGE_REQUEST_TARGET_BRANCH_NAME:-}" ]; then git fetch -q origin "$CI_MERGE_REQUEST_TARGET_BRANCH_NAME"; export OLD="origin/$CI_MERGE_REQUEST_TARGET_BRANCH_NAME"; fi
     - cd "$[[ inputs.dir ]]" && "$CI_PROJECT_DIR/.reasonr-deploy/ci/compat.sh"
+
+# The performance pipeline (ci/perf.sh, plan 0052): a smoke run and the
+# microbenchmarks on each change, a load against the last nightly report on
+# the nightly schedule (a pipeline schedule with NIGHTLY=1). The last
+# nightly reports are the next one's base (perf-base/, from the cache).
+reasonr-perf:
+  stage: $[[ inputs.stage ]]
+  image: $[[ inputs.image ]]
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+    - if: $CI_PIPELINE_SOURCE == "schedule" && $NIGHTLY == "1"
+  cache:
+    key: reasonr-perf-base
+    paths: [perf-base/]
+  script:
+    - rm -rf .reasonr-deploy && git clone -q --depth 1 --branch "$[[ inputs.deploy-ref ]]" "$[[ inputs.deploy-repo ]]" .reasonr-deploy
+    - cd "$[[ inputs.dir ]]" && "$CI_PROJECT_DIR/.reasonr-deploy/ci/perf.sh"
+    - if [ "${NIGHTLY:-}" = "1" ]; then rm -rf perf-base && cp -r perf perf-base; fi
+  artifacts:
+    paths: [perf/]
+    when: always
