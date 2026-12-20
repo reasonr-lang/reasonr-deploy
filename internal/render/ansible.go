@@ -770,6 +770,16 @@ func Ansible(e *env.Environment, out string) ([]string, error) {
 			"roles":  []string{"reasonr.platform.engine"},
 		})
 	}
+	if d := e.Dependencies["monitoring"]; d != nil && d.Placement == env.Systemd && e.Deploy == env.Systemd {
+		// The monitoring's agents on the engine's hosts: their journald is
+		// theirs (roles/monitoring/tasks/agent.yml); after the engine, whose
+		// units they follow by the names there are when they start.
+		plays = append(plays, map[string]any{
+			"name":  "the monitoring's agents",
+			"hosts": "reasonr_engine",
+			"tasks": []any{map[string]any{"ansible.builtin.include_role": map[string]any{"name": "reasonr.platform.monitoring", "tasks_from": "agent"}}},
+		})
+	}
 	// A kind's own steps after the rollout (engine.after), once every host
 	// has the release.
 	if len(e.Engine.After) > 0 && !hostedOnly {

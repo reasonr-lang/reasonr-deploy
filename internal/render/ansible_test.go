@@ -335,3 +335,26 @@ func TestSystemdMetricsPorts(t *testing.T) {
 		t.Errorf("targets %v for %d processes", got, len(procs))
 	}
 }
+
+// TestSystemdMonitoringAgents: on Linux services each engine host's
+// journald is its own, so its agent sends the engine's logs to the
+// monitoring's collector (C4: the collector read only its own host).
+func TestSystemdMonitoringAgents(t *testing.T) {
+	e, err := env.Load("../check/testdata/platform", "staging")
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.Deploy = env.Systemd
+	e.Dependencies["monitoring"] = &env.Dependency{Placement: env.Systemd, Hosts: []string{"vm1"}, Rules: "rules.yaml"}
+	out := t.TempDir()
+	if _, err := Ansible(e, out); err != nil {
+		t.Fatal(err)
+	}
+	site, err := os.ReadFile(filepath.Join(out, "site.yml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(site), "the monitoring's agents") || !strings.Contains(string(site), "tasks_from: agent") {
+		t.Errorf("no agents' play:\n%s", site)
+	}
+}

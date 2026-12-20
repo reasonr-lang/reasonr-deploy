@@ -1,0 +1,32 @@
+# {{ ansible_managed }}
+# The engine's units' logs from this host's journald, by OTLP to the
+# monitoring's collector.
+receivers:
+  journald:
+    units: ["reasonr-engine*"]
+    start_at: end
+    operators:
+      - type: move
+        from: body._SYSTEMD_UNIT
+        to: resource["service.name"]
+      - type: move
+        from: body.MESSAGE
+        to: body
+      # The engine's own lines are JSON: their fields become the record's.
+      - type: json_parser
+        parse_from: body
+        parse_to: attributes
+        if: 'body matches "^\\s*\\{"'
+        severity:
+          parse_from: attributes.level
+processors:
+  batch: {timeout: 2s}
+  resource:
+    attributes:
+      - {key: host.name, value: "{{ inventory_hostname }}", action: upsert}
+exporters:
+  otlp_http:
+    endpoint: "http://{{ reasonr_connections.monitoring }}"
+service:
+  pipelines:
+    logs: {receivers: [journald], processors: [resource, batch], exporters: [otlp_http]}
