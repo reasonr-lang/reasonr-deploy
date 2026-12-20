@@ -312,9 +312,13 @@ func ExtraHosts(e *env.Environment) []string {
 // Process is one of the engine's processes on a host: a role, or one
 // instance of an api role behind the balancer, each on a port of its own.
 type Process struct {
-	Name     string `yaml:"name"`     // engine-api-1: the Compose service and the unit (reasonr-<name>)
-	Roles    string `yaml:"roles"`    // --roles; "all" — every role
-	Listen   string `yaml:"listen"`   // --listen; "" — the configuration's address
+	Name   string `yaml:"name"`   // engine-api-1: the Compose service and the unit (reasonr-<name>)
+	Roles  string `yaml:"roles"`  // --roles; "all" — every role
+	Listen string `yaml:"listen"` // --listen; "" — the configuration's address
+	// Metrics is its --metrics-listen on Linux services, where the
+	// processes of a host share its ports: telemetry.metrics.listen's port
+	// plus its number; "" — the configuration's.
+	Metrics  string `yaml:"metrics"`
 	Port     int    `yaml:"port"`     // where its /readyz answers on the host
 	API      bool   `yaml:"api"`      // it serves the API
 	Replicas int    `yaml:"replicas"` // Compose's replicas of a role that does not serve the API
@@ -390,6 +394,14 @@ func Processes(e *env.Environment) []Process {
 					out[j].Env = map[string]string{}
 				}
 				out[j].Env["REASONR_GATEWAY_API"] = fmt.Sprintf("http://engine:%d", Ports["engine"])
+			}
+		}
+	}
+	if e.Deploy == env.Systemd {
+		config, _ := os.ReadFile(e.ConfigFile())
+		if mp := MetricsPort(config); mp > 0 {
+			for k := range out {
+				out[k].Metrics = fmt.Sprintf(":%d", mp+k)
 			}
 		}
 	}
@@ -935,6 +947,15 @@ func monitoringVars(e *env.Environment, d *env.Dependency, v map[string]any) {
 			continue
 		}
 		addr := e.Inventory.Hosts[h].Address
+		if mp > 0 && e.Deploy == env.Systemd {
+			// Each process of the host at its own metrics port (Process.Metrics).
+			for _, p := range Processes(e) {
+				if p.Metrics != "" && (len(p.Hosts) == 0 || slices.Contains(p.Hosts, h)) {
+					targets = append(targets, addr+p.Metrics)
+				}
+			}
+			continue
+		}
 		if mp > 0 {
 			targets = append(targets, fmt.Sprintf("%s:%d", addr, mp))
 			continue

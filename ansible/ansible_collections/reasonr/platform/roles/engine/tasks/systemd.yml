@@ -120,7 +120,7 @@
       # (compiler plan 0046).
       StateDirectory=reasonr-{{ item.name }}
       {% endif %}
-      ExecStart={{ reasonr_artifact.entrypoint }} serve --model /model --config /etc/reasonr/engine.yaml{{ '' if item.roles == 'all' else ' --roles ' ~ item.roles }}{{ ' --listen ' ~ item.listen if item.listen else '' }}
+      ExecStart={{ reasonr_artifact.entrypoint }} serve --model /model --config /etc/reasonr/engine.yaml{{ '' if item.roles == 'all' else ' --roles ' ~ item.roles }}{{ ' --listen ' ~ item.listen if item.listen else '' }}{{ ' --metrics-listen ' ~ item.metrics if item.metrics | default('') else '' }}
       Restart=on-failure
 
       [Install]

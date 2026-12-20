@@ -299,3 +299,39 @@ func TestAnsibleStopped(t *testing.T) {
 		t.Errorf("no stopped in the engine's variables:\n%s", vars)
 	}
 }
+
+// TestSystemdMetricsPorts: on Linux services the processes of a host share
+// its ports, so each takes telemetry.metrics.listen's port plus its number
+// (--metrics-listen) and the monitoring scrapes each of them (C4: the
+// second process on a host stopped at "address already in use").
+func TestSystemdMetricsPorts(t *testing.T) {
+	e, err := env.Load("../check/testdata/platform", "staging")
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.Deploy = env.Systemd
+	cfg, err := os.ReadFile(e.ConfigFile())
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.Engine.Config = filepath.Join(t.TempDir(), "engine.yaml")
+	if err := os.WriteFile(e.Engine.Config, append(cfg, "\ntelemetry:\n  metrics: { type: prometheus, listen: \":9100\" }\n"...), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	procs := Processes(e)
+	if len(procs) < 2 {
+		t.Fatalf("%d processes", len(procs))
+	}
+	seen := map[string]bool{}
+	for _, p := range procs {
+		if p.Metrics == "" || seen[p.Metrics] {
+			t.Fatalf("the processes' metrics ports: %+v", procs)
+		}
+		seen[p.Metrics] = true
+	}
+	v := map[string]any{}
+	monitoringVars(e, &env.Dependency{Rules: "rules.yaml"}, v)
+	if got := v["targets"].([]string); len(got) < len(procs) {
+		t.Errorf("targets %v for %d processes", got, len(procs))
+	}
+}
