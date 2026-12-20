@@ -22,6 +22,22 @@
   failed_when: false
   when: ansible_os_family == 'RedHat'
 
+- name: The kernel's overcommit mode
+  ansible.builtin.command: sysctl -n vm.overcommit_memory vm.overcommit_ratio
+  register: monitoring_overcommit
+  changed_when: false
+
+# Strict overcommit (2), which a PostgreSQL host by autobase keeps, counts
+# what programs reserve, not what they use: OpenSearch's JVM, Grafana and
+# Prometheus reserve far more, and the JVM does not start. Room for them.
+- name: Room in strict overcommit for the monitoring's programs
+  ansible.posix.sysctl:
+    name: vm.overcommit_ratio
+    value: "80"
+    sysctl_set: true
+  become: true
+  when: monitoring_overcommit.stdout_lines[0] == '2' and (monitoring_overcommit.stdout_lines[1] | int) < 80
+
 - name: The kernel's map count for OpenSearch
   ansible.posix.sysctl:
     name: vm.max_map_count

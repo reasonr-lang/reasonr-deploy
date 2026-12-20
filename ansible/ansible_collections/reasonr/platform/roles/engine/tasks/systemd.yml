@@ -142,12 +142,20 @@
   changed_when: false
   become: true
 
+# engine.migration.stopped: every host's processes stop before the
+# migration runs on one (the play's steps run on every host in turn).
+- name: The engine stopped for a migration that needs it so
+  when: reasonr_engine.stopped | default(false)
+  ansible.builtin.shell: systemctl stop 'reasonr-engine-*.service'
+  changed_when: true
+  become: true
+
 - name: The migration first, once, before any process starts (plan 0042 §3.3)
   ansible.builtin.command: >-
     systemd-run --wait --pipe --collect -p DynamicUser=true -p RootDirectory=/opt/reasonr/engine/root
     -p "BindReadOnlyPaths=/opt/reasonr/engine/engine.yaml:/etc/reasonr/engine.yaml /opt/reasonr/engine/model:/model /opt/reasonr/engine/modules:/modules /etc/hosts /etc/resolv.conf"
     -p EnvironmentFile=/opt/reasonr/engine/env
-    {{ reasonr_artifact.entrypoint }} migrate --model /model --config /etc/reasonr/engine.yaml
+    {{ reasonr_artifact.entrypoint }} migrate{{ ' --stopped' if reasonr_engine.stopped | default(false) else '' }} --model /model --config /etc/reasonr/engine.yaml
   run_once: true
   become: true
 

@@ -581,12 +581,13 @@ func Ansible(e *env.Environment, out string) ([]string, error) {
 		envVars["REASONR_MEMBERS"] = m
 	}
 	procs := Processes(e)
-	refuse := int64(0)
+	refuse, stopped := int64(0), false
 	if m := e.Engine.Migration; m != nil {
-		refuse = m.RefuseRows
+		refuse, stopped = m.RefuseRows, m.Stopped
 	}
 	vars["reasonr_engine"] = map[string]any{
 		"refuse_rows": refuse,
+		"stopped":     stopped,
 		"env":         envVars,
 		"mode":        e.Deploy,
 		"processes":   procs,

@@ -32,11 +32,19 @@
   changed_when: false
   become: true
 
+# engine.migration.stopped: every host's processes stop before the
+# migration runs (the play's steps run on every host in turn).
+- name: The engine stopped for a migration that needs it so
+  when: reasonr_engine.stopped | default(false)
+  ansible.builtin.command: docker compose -f /opt/reasonr/engine/compose.yaml stop
+  changed_when: true
+  become: true
+
 - name: The migration first, once, before any process starts (plan 0042 §3.3)
   ansible.builtin.command: >-
     docker compose -f /opt/reasonr/engine/compose.yaml run --rm --no-deps
     {{ (engine_processes | rejectattr("state") | first).name }}
-    migrate --model /model --config /etc/reasonr/engine.yaml
+    migrate{{ ' --stopped' if reasonr_engine.stopped | default(false) else '' }} --model /model --config /etc/reasonr/engine.yaml
   become: true
   # Its output is the same with or without a change; a drift check
   # (--check) skips it.

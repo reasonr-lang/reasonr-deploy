@@ -173,6 +173,12 @@ type Migration struct {
 	// writes wait until it commits on a table of more rows (reasonrd
 	// migrate --plan --refuse-rows): such a change is split over releases.
 	RefuseRows int64 `yaml:"refuseRows"`
+	// Stopped makes a release's migration with the engine stopped: every
+	// engine process stops, reasonrd migrate --stopped runs, the new
+	// release starts. A change the previous release cannot read while it
+	// still runs (a field that becomes @sensitive, E1109) then takes one
+	// release instead of two, with downtime. Compose and Linux services.
+	Stopped bool `yaml:"stopped"`
 }
 
 // Dependency is a part the engine needs and where it is placed.

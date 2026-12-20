@@ -278,3 +278,24 @@ func TestAnsiblePresidio(t *testing.T) {
 		t.Errorf("no presidio play:\n%s", site)
 	}
 }
+
+// TestAnsibleStopped: engine.migration.stopped stops every engine process
+// before the migration, which runs with --stopped (E1109 in one release).
+func TestAnsibleStopped(t *testing.T) {
+	e, err := env.Load("../check/testdata/platform", "staging")
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.Engine.Migration = &env.Migration{Stopped: true}
+	out := t.TempDir()
+	if _, err := Ansible(e, out); err != nil {
+		t.Fatal(err)
+	}
+	vars, err := os.ReadFile(filepath.Join(out, "group_vars", "all.yml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(vars), "stopped: true") {
+		t.Errorf("no stopped in the engine's variables:\n%s", vars)
+	}
+}

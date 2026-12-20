@@ -81,6 +81,9 @@ func Kubernetes(e *env.Environment, out string, g GitOps) ([]string, error) {
 	if e.Deploy != env.Kubernetes {
 		return nil, fmt.Errorf("the environment deploys by %s, not by Kubernetes", e.Deploy)
 	}
+	if m := e.Engine.Migration; m != nil && m.Stopped {
+		return nil, fmt.Errorf("engine.migration.stopped: Compose and Linux services only; in Kubernetes scale the engine to 0, run reasonrd migrate --stopped as a Job, then sync")
+	}
 	if g.Preview != "" {
 		e = e.Preview(g.Preview)
 	}
