@@ -528,6 +528,8 @@ func Kubernetes(e *env.Environment, out string, g GitOps) ([]string, error) {
 		plan["name"] = "plan"
 		migrateSpec["initContainers"] = []any{plan}
 	}
+	sum := sha256.Sum256(config)
+	configSum := hex.EncodeToString(sum[:8])
 	docs := []any{
 		map[string]any{"apiVersion": "v1", "kind": "ConfigMap", "metadata": meta("engine", 1), "data": map[string]any{"engine.yaml": string(config)}},
 		// The migration first (plan 0042 §5): a hook before the rollout.
@@ -569,7 +571,7 @@ func Kubernetes(e *env.Environment, out string, g GitOps) ([]string, error) {
 		c["readinessProbe"] = probe
 		c["livenessProbe"] = map[string]any{"httpGet": map[string]any{"path": "/healthz", "port": Ports["engine"]}, "periodSeconds": 10, "initialDelaySeconds": 60}
 		if st := e.Engine.State[r]; st != nil {
-			docs = append(docs, stateSet(meta, name, labels, c, volumes, st, replicas(e.Engine.Roles[r]))...)
+			docs = append(docs, stateSet(meta, name, labels, c, volumes, st, replicas(e.Engine.Roles[r]), configSum)...)
 			continue
 		}
 		m := meta(name, 4)
@@ -578,7 +580,8 @@ func Kubernetes(e *env.Environment, out string, g GitOps) ([]string, error) {
 			"spec": map[string]any{"replicas": replicas(e.Engine.Roles[r]), "selector": map[string]any{"matchLabels": labels},
 				// Rolling: one at a time, the new one ready first.
 				"strategy": map[string]any{"type": "RollingUpdate", "rollingUpdate": map[string]any{"maxUnavailable": 0, "maxSurge": 1}},
-				"template": map[string]any{"metadata": map[string]any{"labels": labels},
+				// A changed engine.yaml rolls the processes: the pods read it at start.
+				"template": map[string]any{"metadata": map[string]any{"labels": labels, "annotations": map[string]any{"reasonr.dev/config": configSum}},
 					// The engine drains on SIGTERM (5 s out of the Service,
 					// then the requests in flight): well within the grace.
 					"spec": map[string]any{"containers": []any{c}, "volumes": volumes, "terminationGracePeriodSeconds": 30}}}})
@@ -1189,7 +1192,7 @@ func stateMembers(e *env.Environment, ns string) string {
 // claim each for REASONR_STATE; the headless Service that names them,
 // resolved before they are ready; at most one away for a node's
 // maintenance. A pod finds its number by its name (REASONR_MEMBERS).
-func stateSet(meta func(string, int) map[string]any, name string, labels map[string]any, c map[string]any, volumes []any, st *env.StateRole, replicas int) []any {
+func stateSet(meta func(string, int) map[string]any, name string, labels map[string]any, c map[string]any, volumes []any, st *env.StateRole, replicas int, configSum string) []any {
 	c["env"] = append(c["env"].([]any), map[string]any{"name": "REASONR_STATE", "value": "/var/lib/reasonr"})
 	c["volumeMounts"] = append(slices.Clone(c["volumeMounts"].([]any)), map[string]any{"name": "state", "mountPath": "/var/lib/reasonr"})
 	var ports []any
@@ -1211,7 +1214,7 @@ func stateSet(meta func(string, int) map[string]any, name string, labels map[str
 			"spec": map[string]any{"serviceName": name, "replicas": replicas, "podManagementPolicy": "Parallel",
 				"updateStrategy": map[string]any{"type": "RollingUpdate"},
 				"selector":       map[string]any{"matchLabels": labels},
-				"template": map[string]any{"metadata": map[string]any{"labels": labels},
+				"template": map[string]any{"metadata": map[string]any{"labels": labels, "annotations": map[string]any{"reasonr.dev/config": configSum}},
 					"spec": map[string]any{"containers": []any{c}, "volumes": volumes, "terminationGracePeriodSeconds": 30}},
 				"volumeClaimTemplates": []any{map[string]any{"metadata": map[string]any{"name": "state"},
 					"spec": map[string]any{"accessModes": []any{"ReadWriteOnce"}, "resources": map[string]any{"requests": map[string]any{"storage": size}}}}}}},
