@@ -171,6 +171,25 @@
 - name: Flush the restarts
   ansible.builtin.meta: flush_handlers
 
+# Grafana takes GF_SECURITY_ADMIN_PASSWORD only when it makes its database:
+# the environment's secret is set on every play.
+- name: Grafana's administrator has the environment's password
+  ansible.builtin.command:
+    argv:
+      - "{{ monitoring_dir }}/grafana-app/bin/grafana"
+      - cli
+      - --homepath
+      - "{{ monitoring_dir }}/grafana-app"
+      - --configOverrides
+      - "cfg:paths.data={{ monitoring_dir }}/data/grafana"
+      - admin
+      - reset-admin-password
+      - "{{ reasonr_secrets['grafana-password'] | default('admin') }}"
+  become: true
+  become_user: reasonr-mon
+  changed_when: false
+  no_log: true
+
 - name: OpenSearch answers
   ansible.builtin.uri:
     url: http://127.0.0.1:9200/_cluster/health
