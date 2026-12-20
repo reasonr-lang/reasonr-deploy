@@ -113,6 +113,12 @@ type Artifact struct {
 	// registry is reached (a local virtual machine); relative to the
 	// platform.
 	Files []string `yaml:"files"`
+	// Compiled is the engine's build manifest (reasonr-build), relative to
+	// the platform: the image's engine (Entrypoint) is built anew with the
+	// model's program compiled to Go (compiler plan 0055), its logic
+	// machine code, the model file beside it with no code for the
+	// interpreter. "" — the engine runs the program as it is.
+	Compiled string `yaml:"compiled"`
 }
 
 // Engine is how the engine runs.

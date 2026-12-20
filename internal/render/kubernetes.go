@@ -837,6 +837,60 @@ var BuildProgram = func(dir, ext, out string) error {
 	return nil
 }
 
+// BuildCompiled writes the program of the model in dir with extension ext
+// compiled to Go into goDir and the model file with no code for the
+// interpreter to out: reasonr build --go goDir -o out (compiler plan 0055).
+var BuildCompiled = func(dir, ext, goDir, out string) error {
+	out, err := filepath.Abs(out)
+	if err != nil {
+		return err
+	}
+	if goDir, err = filepath.Abs(goDir); err != nil {
+		return err
+	}
+	args := []string{"build", "--go", goDir, "-o", out}
+	if ext != "" {
+		args = append(args, "--extension", ext)
+	}
+	cmd := exec.Command(cmpOr(os.Getenv("REASONR"), "reasonr"), append(args, filepath.Base(dir))...)
+	cmd.Dir = filepath.Dir(dir)
+	if b, err := cmd.CombinedOutput(); err != nil {
+		return fmt.Errorf("reasonr build --go: %v\n%s", err, b)
+	}
+	return nil
+}
+
+// compiledDockerfile is the engine image's build with the model's program
+// compiled (artifact.compiled): reasonr-build of the manifest's engine
+// version links the program's Go code into the engine, which replaces the
+// image's, beside the model file.
+func compiledDockerfile(e *env.Environment) (string, error) {
+	manifest, err := os.ReadFile(filepath.Join(e.Root, e.Artifact.Compiled))
+	if err != nil {
+		return "", fmt.Errorf("artifact.compiled: %w", err)
+	}
+	var m struct {
+		Engine string `yaml:"engine"`
+	}
+	if err := yaml.Unmarshal(manifest, &m); err != nil {
+		return "", fmt.Errorf("artifact.compiled: %w", err)
+	}
+	_, version, ok := strings.Cut(strings.TrimSpace(m.Engine), " ")
+	if !ok {
+		return "", fmt.Errorf("artifact.compiled: %s has no engine: module version", e.Artifact.Compiled)
+	}
+	entry := cmpOr(e.Artifact.Entrypoint, "/reasonrd")
+	var b strings.Builder
+	fmt.Fprintf(&b, "# syntax=docker/dockerfile:1\n# The engine's image of %s: %s with its engine built anew with the model's\n# program compiled to Go, and the model file (reasonr-deploy image).\n", e.Name, e.Artifact.Image)
+	fmt.Fprintf(&b, "FROM golang:%s AS build\nRUN go install github.com/tycheg/reasonr-engine/cmd/reasonr-build@%s\nWORKDIR /build\nCOPY components.yaml ./\nCOPY compiled ./compiled\n", goVersion, version)
+	b.WriteString("RUN CGO_ENABLED=0 reasonr-build -f components.yaml --compiled compiled -o /engine\n\n")
+	fmt.Fprintf(&b, "FROM %s\nCOPY --from=build /engine %s\nCOPY model.rrm /model.rrm\n", e.Artifact.Image, entry)
+	return b.String(), nil
+}
+
+// goVersion is the Go of the compiled engine's build: the framework's.
+const goVersion = "1.27.4"
+
 // appDockerfile is the engine image's build: the artifact's image and the
 // model's program in /model.rrm; with tenants of several models, the
 // model's sources in /model and module i of reasonr.yaml in /modules/i
@@ -883,11 +937,28 @@ func AppContext(e *env.Environment, dir string) error {
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return err
 	}
-	if ext, one := imageExtension(config); one {
+	if ext, one := imageExtension(config); one && e.Artifact.Compiled != "" {
+		if df, err = compiledDockerfile(e); err != nil {
+			return err
+		}
+		if err := BuildCompiled(model, ext, filepath.Join(dir, "compiled"), filepath.Join(dir, "model.rrm")); err != nil {
+			return err
+		}
+		manifest, err := os.ReadFile(filepath.Join(e.Root, e.Artifact.Compiled))
+		if err != nil {
+			return err
+		}
+		if err := os.WriteFile(filepath.Join(dir, "components.yaml"), manifest, 0o644); err != nil {
+			return err
+		}
+		return os.WriteFile(filepath.Join(dir, "Dockerfile"), []byte(df), 0o644)
+	} else if one {
 		if err := BuildProgram(model, ext, filepath.Join(dir, "model.rrm")); err != nil {
 			return err
 		}
 		return os.WriteFile(filepath.Join(dir, "Dockerfile"), []byte(df), 0o644)
+	} else if e.Artifact.Compiled != "" {
+		return fmt.Errorf("artifact.compiled: the tenants use several models; a compiled engine holds one model's program")
 	}
 	mods, err := Modules(model)
 	if err != nil {
