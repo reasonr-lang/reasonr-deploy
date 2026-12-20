@@ -1,0 +1,79 @@
+---
+# Presidio's analyzer as a Linux service: the pip package of the
+# environment's version in its own virtual environment, spaCy's models of
+# the languages, the REST API of its image (files/analyzer.py).
+- name: Python's virtual environments
+  ansible.builtin.package:
+    name: "{{ ['python3-venv', 'python3-pip'] if ansible_os_family == 'Debian' else ['python3-pip'] }}"
+    state: present
+  become: true
+
+- name: Presidio's user
+  ansible.builtin.user:
+    name: presidio
+    system: true
+    shell: /usr/sbin/nologin
+    home: /var/lib/presidio
+  become: true
+
+- name: Presidio's analyzer of the version
+  ansible.builtin.pip:
+    name: "presidio-analyzer=={{ reasonr_presidio.version }}.*"
+    virtualenv: /opt/presidio
+    virtualenv_command: python3 -m venv
+  become: true
+  notify: Presidio restarted
+
+- name: The languages' models
+  ansible.builtin.command: "/opt/presidio/bin/python -m spacy download {{ presidio_models[item] }}"
+  vars:
+    presidio_models: {en: en_core_web_lg, de: de_core_news_lg, es: es_core_news_lg, fr: fr_core_news_lg}
+  loop: "{{ reasonr_presidio.languages | default(['en']) }}"
+  args:
+    creates: "/opt/presidio/.model-{{ item }}"
+  become: true
+
+- name: The models marked
+  ansible.builtin.file:
+    path: "/opt/presidio/.model-{{ item }}"
+    state: touch
+    mode: "0644"
+  loop: "{{ reasonr_presidio.languages | default(['en']) }}"
+  become: true
+
+- name: The service's program
+  ansible.builtin.copy:
+    src: analyzer.py
+    dest: /opt/presidio/analyzer.py
+    mode: "0644"
+  become: true
+  notify: Presidio restarted
+
+- name: The unit
+  ansible.builtin.copy:
+    dest: /etc/systemd/system/presidio.service
+    mode: "0644"
+    content: |
+      [Unit]
+      Description=Presidio's analyzer (ReasonR's egress guard)
+      After=network-online.target
+
+      [Service]
+      User=presidio
+      Environment=PORT=5002
+      Environment=PRESIDIO_LANGUAGES={{ reasonr_presidio.languages | default(['en']) | join(',') }}
+      ExecStart=/opt/presidio/bin/python /opt/presidio/analyzer.py
+      Restart=always
+
+      [Install]
+      WantedBy=multi-user.target
+  become: true
+  notify: Presidio restarted
+
+- name: Presidio running
+  ansible.builtin.systemd_service:
+    name: presidio
+    state: started
+    enabled: true
+    daemon_reload: true
+  become: true

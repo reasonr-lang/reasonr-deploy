@@ -5,6 +5,7 @@ import (
 	"encoding/hex"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"sort"
@@ -79,6 +80,9 @@ const (
 func Kubernetes(e *env.Environment, out string, g GitOps) ([]string, error) {
 	if e.Deploy != env.Kubernetes {
 		return nil, fmt.Errorf("the environment deploys by %s, not by Kubernetes", e.Deploy)
+	}
+	if m := e.Engine.Migration; m != nil && m.Stopped {
+		return nil, fmt.Errorf("engine.migration.stopped: Compose and Linux services only; in Kubernetes scale the engine to 0, run reasonrd migrate --stopped as a Job, then sync")
 	}
 	if g.Preview != "" {
 		e = e.Preview(g.Preview)
@@ -367,6 +371,25 @@ func Kubernetes(e *env.Environment, out string, g GitOps) ([]string, error) {
 			return nil, err
 		}
 	}
+	if d := e.Dependencies["presidio"]; d != nil && d.Placement == env.Kubernetes {
+		// Presidio's analyzer (compiler plan 0054): stateless, its NLP
+		// models in its image; the engine's egress guard calls it inside
+		// the cluster.
+		port := Ports["presidio"]
+		probe := map[string]any{"httpGet": map[string]any{"path": "/health", "port": port}, "periodSeconds": 5, "failureThreshold": 60}
+		c := map[string]any{"name": "presidio", "image": "mcr.microsoft.com/presidio-analyzer:" + d.Version,
+			"env":            []any{map[string]any{"name": "PORT", "value": strconv.Itoa(port)}},
+			"ports":          []any{map[string]any{"name": "http", "containerPort": port}},
+			"readinessProbe": probe, "startupProbe": probe,
+			"resources": map[string]any{"requests": map[string]any{"cpu": "250m", "memory": "1Gi"}, "limits": map[string]any{"memory": "2Gi"}}}
+		dep := map[string]any{"apiVersion": "apps/v1", "kind": "Deployment", "metadata": meta("presidio", -2),
+			"spec": map[string]any{"replicas": max(d.Instances, 1), "selector": map[string]any{"matchLabels": map[string]any{"app": "presidio"}},
+				"template": map[string]any{"metadata": map[string]any{"labels": map[string]any{"app": "presidio"}},
+					"spec": map[string]any{"containers": []any{c}}}}}
+		if err := write("env/20-presidio.yaml", dep, alias("presidio", port, map[string]any{"app": "presidio"}, -2)); err != nil {
+			return nil, err
+		}
+	}
 	if d := e.Dependencies["clickhouse"]; d != nil && d.Placement == env.Kubernetes {
 		// The analytics store (compiler plan 0047, A10): one server or a
 		// cluster of n that each keep the whole data set, Keeper on each;
@@ -496,7 +519,7 @@ func Kubernetes(e *env.Environment, out string, g GitOps) ([]string, error) {
 	}
 	container := func(args ...string) map[string]any {
 		return map[string]any{"name": "engine", "image": image, "imagePullPolicy": "IfNotPresent",
-			"args": append(args, "--config", "/etc/reasonr/engine.yaml", "--model", "/model"), "env": envs,
+			"args": append(args, "--config", "/etc/reasonr/engine.yaml", "--model", imageModel(config)), "env": envs,
 			"volumeMounts": []any{map[string]any{"name": "config", "mountPath": "/etc/reasonr"}}}
 	}
 	volumes := []any{map[string]any{"name": "config", "configMap": map[string]any{"name": "engine"}}}
@@ -508,6 +531,8 @@ func Kubernetes(e *env.Environment, out string, g GitOps) ([]string, error) {
 		plan["name"] = "plan"
 		migrateSpec["initContainers"] = []any{plan}
 	}
+	sum := sha256.Sum256(config)
+	configSum := hex.EncodeToString(sum[:8])
 	docs := []any{
 		map[string]any{"apiVersion": "v1", "kind": "ConfigMap", "metadata": meta("engine", 1), "data": map[string]any{"engine.yaml": string(config)}},
 		// The migration first (plan 0042 §5): a hook before the rollout.
@@ -549,7 +574,7 @@ func Kubernetes(e *env.Environment, out string, g GitOps) ([]string, error) {
 		c["readinessProbe"] = probe
 		c["livenessProbe"] = map[string]any{"httpGet": map[string]any{"path": "/healthz", "port": Ports["engine"]}, "periodSeconds": 10, "initialDelaySeconds": 60}
 		if st := e.Engine.State[r]; st != nil {
-			docs = append(docs, stateSet(meta, name, labels, c, volumes, st, replicas(e.Engine.Roles[r]))...)
+			docs = append(docs, stateSet(meta, name, labels, c, volumes, st, replicas(e.Engine.Roles[r]), configSum)...)
 			continue
 		}
 		m := meta(name, 4)
@@ -558,7 +583,8 @@ func Kubernetes(e *env.Environment, out string, g GitOps) ([]string, error) {
 			"spec": map[string]any{"replicas": replicas(e.Engine.Roles[r]), "selector": map[string]any{"matchLabels": labels},
 				// Rolling: one at a time, the new one ready first.
 				"strategy": map[string]any{"type": "RollingUpdate", "rollingUpdate": map[string]any{"maxUnavailable": 0, "maxSurge": 1}},
-				"template": map[string]any{"metadata": map[string]any{"labels": labels},
+				// A changed engine.yaml rolls the processes: the pods read it at start.
+				"template": map[string]any{"metadata": map[string]any{"labels": labels, "annotations": map[string]any{"reasonr.dev/config": configSum}},
 					// The engine drains on SIGTERM (5 s out of the Service,
 					// then the requests in flight): well within the grace.
 					"spec": map[string]any{"containers": []any{c}, "volumes": volumes, "terminationGracePeriodSeconds": 30}}}})
@@ -673,11 +699,11 @@ func Kubernetes(e *env.Environment, out string, g GitOps) ([]string, error) {
 		}
 	}
 
-	// The image the engine runs: the artifact's with the model and its
-	// modules, until the engine starts from a built program (roadmap item
-	// 33.1); reasonr-deploy image builds it.
+	// The image the engine runs: the artifact's with the model's program
+	// (or, with tenants of several models, the model and its modules);
+	// reasonr-deploy image builds it.
 	if e.Artifact.Model != "" {
-		df, err := appDockerfile(e)
+		df, err := appDockerfile(e, config)
 		if err != nil {
 			return nil, err
 		}
@@ -767,14 +793,124 @@ func secretRef(name string) map[string]any {
 	return map[string]any{"secretKeyRef": map[string]any{"name": "reasonr-secrets", "key": name}}
 }
 
-// appDockerfile is the engine image's build: the artifact's image, the
-// model in /model, module i of reasonr.yaml in /modules/i (REASONR_MODULES).
-func appDockerfile(e *env.Environment) (string, error) {
+// imageExtension is the model every tenant of the engine's configuration
+// uses (tenants: {t: {extension: …}}), "" — the base; one is false when
+// they use several. A model's program (reasonr build -o) holds one.
+func imageExtension(config []byte) (ext string, one bool) {
+	var c struct {
+		Tenants map[string]struct {
+			Extension string `yaml:"extension"`
+		} `yaml:"tenants"`
+	}
+	_ = yaml.Unmarshal(config, &c)
+	exts := map[string]bool{}
+	for _, t := range c.Tenants {
+		exts[t.Extension] = true
+		ext = t.Extension
+	}
+	if len(exts) > 1 {
+		return "", false
+	}
+	return ext, true
+}
+
+// imageModel is where the engine's image holds the model: its program
+// /model.rrm when the tenants use one model, its sources /model otherwise.
+func imageModel(config []byte) string {
+	if _, one := imageExtension(config); one {
+		return "/model.rrm"
+	}
+	return "/model"
+}
+
+// BuildProgram writes the program of the model in dir with extension ext
+// ("" — the base) to file out: reasonr build -o, with the reasonr of
+// $REASONR or of PATH, in the model's project.
+var BuildProgram = func(dir, ext, out string) error {
+	out, err := filepath.Abs(out)
+	if err != nil {
+		return err
+	}
+	args := []string{"build", "-o", out}
+	if ext != "" {
+		args = append(args, "--extension", ext)
+	}
+	cmd := exec.Command(cmpOr(os.Getenv("REASONR"), "reasonr"), append(args, filepath.Base(dir))...)
+	cmd.Dir = filepath.Dir(dir)
+	if b, err := cmd.CombinedOutput(); err != nil {
+		return fmt.Errorf("reasonr build: %v\n%s", err, b)
+	}
+	return nil
+}
+
+// BuildCompiled writes the program of the model in dir with extension ext
+// compiled to Go into goDir and the model file with no code for the
+// interpreter to out: reasonr build --go goDir -o out (compiler plan 0055).
+var BuildCompiled = func(dir, ext, goDir, out string) error {
+	out, err := filepath.Abs(out)
+	if err != nil {
+		return err
+	}
+	if goDir, err = filepath.Abs(goDir); err != nil {
+		return err
+	}
+	args := []string{"build", "--go", goDir, "-o", out}
+	if ext != "" {
+		args = append(args, "--extension", ext)
+	}
+	cmd := exec.Command(cmpOr(os.Getenv("REASONR"), "reasonr"), append(args, filepath.Base(dir))...)
+	cmd.Dir = filepath.Dir(dir)
+	if b, err := cmd.CombinedOutput(); err != nil {
+		return fmt.Errorf("reasonr build --go: %v\n%s", err, b)
+	}
+	return nil
+}
+
+// compiledDockerfile is the engine image's build with the model's program
+// compiled (artifact.compiled): reasonr-build of the manifest's engine
+// version links the program's Go code into the engine, which replaces the
+// image's, beside the model file.
+func compiledDockerfile(e *env.Environment) (string, error) {
+	manifest, err := os.ReadFile(filepath.Join(e.Root, e.Artifact.Compiled))
+	if err != nil {
+		return "", fmt.Errorf("artifact.compiled: %w", err)
+	}
+	var m struct {
+		Engine string `yaml:"engine"`
+	}
+	if err := yaml.Unmarshal(manifest, &m); err != nil {
+		return "", fmt.Errorf("artifact.compiled: %w", err)
+	}
+	_, version, ok := strings.Cut(strings.TrimSpace(m.Engine), " ")
+	if !ok {
+		return "", fmt.Errorf("artifact.compiled: %s has no engine: module version", e.Artifact.Compiled)
+	}
+	entry := cmpOr(e.Artifact.Entrypoint, "/reasonrd")
+	var b strings.Builder
+	fmt.Fprintf(&b, "# syntax=docker/dockerfile:1\n# The engine's image of %s: %s with its engine built anew with the model's\n# program compiled to Go, and the model file (reasonr-deploy image).\n", e.Name, e.Artifact.Image)
+	fmt.Fprintf(&b, "FROM golang:%s AS build\nRUN go install github.com/tycheg/reasonr-engine/cmd/reasonr-build@%s\nWORKDIR /build\nCOPY components.yaml ./\nCOPY compiled ./compiled\n", goVersion, version)
+	b.WriteString("RUN CGO_ENABLED=0 reasonr-build -f components.yaml --compiled compiled -o /engine\n\n")
+	fmt.Fprintf(&b, "FROM %s\nCOPY --from=build /engine %s\nCOPY model.rrm /model.rrm\n", e.Artifact.Image, entry)
+	return b.String(), nil
+}
+
+// goVersion is the Go of the compiled engine's build: the framework's.
+const goVersion = "1.27.4"
+
+// appDockerfile is the engine image's build: the artifact's image and the
+// model's program in /model.rrm; with tenants of several models, the
+// model's sources in /model and module i of reasonr.yaml in /modules/i
+// (REASONR_MODULES).
+func appDockerfile(e *env.Environment, config []byte) (string, error) {
+	var b strings.Builder
+	if _, one := imageExtension(config); one {
+		fmt.Fprintf(&b, "# The engine's image of %s: %s with the model's program (reasonr-deploy image).\nFROM %s\nCOPY model.rrm /model.rrm\n", e.Name, e.Artifact.Image, e.Artifact.Image)
+		return b.String(), nil
+	}
 	mods, err := Modules(filepath.Join(e.Root, e.Artifact.Model))
 	if err != nil {
 		return "", err
 	}
-	var b strings.Builder
 	fmt.Fprintf(&b, "# The engine's image of %s: %s with the model and its modules (reasonr-deploy image).\nFROM %s\nCOPY model /model\n", e.Name, e.Artifact.Image, e.Artifact.Image)
 	var list []string
 	for i, m := range mods {
@@ -787,19 +923,51 @@ func appDockerfile(e *env.Environment) (string, error) {
 	return b.String(), nil
 }
 
-// AppContext puts the engine image's build into dir: its Dockerfile, the
-// model (with its reasonr.yaml) and its modules.
+// AppContext puts the engine image's build into dir: its Dockerfile and
+// the model's program — or, with tenants of several models, the model
+// (with its reasonr.yaml) and its modules. A program starts the engine at
+// once, and the image carries no sources.
 func AppContext(e *env.Environment, dir string) error {
-	df, err := appDockerfile(e)
+	config, err := os.ReadFile(e.ConfigFile())
+	if err != nil {
+		return err
+	}
+	df, err := appDockerfile(e, config)
 	if err != nil {
 		return err
 	}
 	model := filepath.Join(e.Root, e.Artifact.Model)
-	mods, err := Modules(model)
-	if err != nil {
+	if err := os.RemoveAll(dir); err != nil {
 		return err
 	}
-	if err := os.RemoveAll(dir); err != nil {
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return err
+	}
+	if ext, one := imageExtension(config); one && e.Artifact.Compiled != "" {
+		if df, err = compiledDockerfile(e); err != nil {
+			return err
+		}
+		if err := BuildCompiled(model, ext, filepath.Join(dir, "compiled"), filepath.Join(dir, "model.rrm")); err != nil {
+			return err
+		}
+		manifest, err := os.ReadFile(filepath.Join(e.Root, e.Artifact.Compiled))
+		if err != nil {
+			return err
+		}
+		if err := os.WriteFile(filepath.Join(dir, "components.yaml"), manifest, 0o644); err != nil {
+			return err
+		}
+		return os.WriteFile(filepath.Join(dir, "Dockerfile"), []byte(df), 0o644)
+	} else if one {
+		if err := BuildProgram(model, ext, filepath.Join(dir, "model.rrm")); err != nil {
+			return err
+		}
+		return os.WriteFile(filepath.Join(dir, "Dockerfile"), []byte(df), 0o644)
+	} else if e.Artifact.Compiled != "" {
+		return fmt.Errorf("artifact.compiled: the tenants use several models; a compiled engine holds one model's program")
+	}
+	mods, err := Modules(model)
+	if err != nil {
 		return err
 	}
 	if err := copyDir(model, filepath.Join(dir, "model")); err != nil {
@@ -1027,7 +1195,7 @@ func stateMembers(e *env.Environment, ns string) string {
 // claim each for REASONR_STATE; the headless Service that names them,
 // resolved before they are ready; at most one away for a node's
 // maintenance. A pod finds its number by its name (REASONR_MEMBERS).
-func stateSet(meta func(string, int) map[string]any, name string, labels map[string]any, c map[string]any, volumes []any, st *env.StateRole, replicas int) []any {
+func stateSet(meta func(string, int) map[string]any, name string, labels map[string]any, c map[string]any, volumes []any, st *env.StateRole, replicas int, configSum string) []any {
 	c["env"] = append(c["env"].([]any), map[string]any{"name": "REASONR_STATE", "value": "/var/lib/reasonr"})
 	c["volumeMounts"] = append(slices.Clone(c["volumeMounts"].([]any)), map[string]any{"name": "state", "mountPath": "/var/lib/reasonr"})
 	var ports []any
@@ -1049,7 +1217,7 @@ func stateSet(meta func(string, int) map[string]any, name string, labels map[str
 			"spec": map[string]any{"serviceName": name, "replicas": replicas, "podManagementPolicy": "Parallel",
 				"updateStrategy": map[string]any{"type": "RollingUpdate"},
 				"selector":       map[string]any{"matchLabels": labels},
-				"template": map[string]any{"metadata": map[string]any{"labels": labels},
+				"template": map[string]any{"metadata": map[string]any{"labels": labels, "annotations": map[string]any{"reasonr.dev/config": configSum}},
 					"spec": map[string]any{"containers": []any{c}, "volumes": volumes, "terminationGracePeriodSeconds": 30}},
 				"volumeClaimTemplates": []any{map[string]any{"metadata": map[string]any{"name": "state"},
 					"spec": map[string]any{"accessModes": []any{"ReadWriteOnce"}, "resources": map[string]any{"requests": map[string]any{"storage": size}}}}}}},

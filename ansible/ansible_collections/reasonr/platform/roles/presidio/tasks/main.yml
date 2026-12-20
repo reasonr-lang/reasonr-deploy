@@ -1,0 +1,5 @@
+---
+# Presidio's analyzer (compiler plan 0054): the engine's egress guard asks
+# it for the personal data in free text, inside the perimeter.
+- name: The presidio by its mode
+  ansible.builtin.include_tasks: "{{ reasonr_presidio.mode | default('compose') }}.yml"

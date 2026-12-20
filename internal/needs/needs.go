@@ -72,6 +72,9 @@ func Config(file string) (Set, error) {
 			Metrics *struct{ Type string } `yaml:"metrics"`
 			Traces  *struct{ Type string } `yaml:"traces"`
 		} `yaml:"telemetry"`
+		Egress *struct {
+			Recognizer *struct{ Type string } `yaml:"recognizer"`
+		} `yaml:"egress"`
 	}
 	if err := yaml.Unmarshal(data, &c); err != nil {
 		return nil, fmt.Errorf("%s: %v", file, err)
@@ -105,6 +108,11 @@ func Config(file string) (Set, error) {
 		if a.Type == "oidc" && strings.Contains(a.Issuer, "/realms/") {
 			s.add("keycloak", "the sign-in (a Keycloak realm per tenant)")
 		}
+	}
+	// Presidio's analyzer finds personal data in the free text that goes
+	// to external models (compiler plan 0054), inside the perimeter.
+	if c.Egress != nil && c.Egress.Recognizer != nil && c.Egress.Recognizer.Type == "presidio" {
+		s.add("presidio", "the egress guard's recognizer")
 	}
 	// The monitoring stack watches an engine that serves its metrics or
 	// exports its traces (compiler plan 0048, §7).

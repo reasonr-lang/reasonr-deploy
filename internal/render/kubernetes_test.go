@@ -518,3 +518,62 @@ func TestKubernetesRestoreAnalytics(t *testing.T) {
 		t.Errorf("the restored namespace has no ClickHouse of its own: %v", err)
 	}
 }
+
+// TestKubernetesPresidio: the egress guard's recognizer as a Deployment and
+// its Service at the port the engine reaches (compiler plan 0054).
+func TestKubernetesPresidio(t *testing.T) {
+	e, err := env.Load("../check/testdata/platform", "egress-k8s")
+	if err != nil {
+		t.Fatal(err)
+	}
+	out := t.TempDir()
+	if _, err := Kubernetes(e, out, GitOps{Repo: "https://git.example.com/acme/gitops", Path: "egress"}); err != nil {
+		t.Fatal(err)
+	}
+	data, err := os.ReadFile(filepath.Join(out, "env/20-presidio.yaml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{"kind: Deployment", "mcr.microsoft.com/presidio-analyzer:2.2", "replicas: 2", "path: /health", "kind: Service", "port: 5002"} {
+		if !strings.Contains(string(data), want) {
+			t.Errorf("no %q in the presidio:\n%s", want, data)
+		}
+	}
+}
+
+// TestKubernetesConfigRolls: the engine's pods carry engine.yaml's hash,
+// so a change of the configuration alone rolls them (they read it at
+// start): without it, Argo CD updates the ConfigMap and the pods keep the
+// old one.
+func TestKubernetesConfigRolls(t *testing.T) {
+	render := func(extra string) string {
+		e, err := env.Load("../check/testdata/platform", "staging-k8s")
+		if err != nil {
+			t.Fatal(err)
+		}
+		cfg, err := os.ReadFile(e.ConfigFile())
+		if err != nil {
+			t.Fatal(err)
+		}
+		e.Engine.Config = filepath.Join(t.TempDir(), "engine.yaml")
+		if err := os.WriteFile(e.Engine.Config, append(cfg, extra...), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		out := t.TempDir()
+		if _, err := Kubernetes(e, out, GitOps{Repo: "https://git.example.com/acme/gitops", Path: "staging"}); err != nil {
+			t.Fatal(err)
+		}
+		b, err := os.ReadFile(filepath.Join(out, "env/40-engine.yaml"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		i := strings.Index(string(b), "reasonr.dev/config: ")
+		if i < 0 {
+			t.Fatalf("no configuration hash on the engine's pods:\n%s", b)
+		}
+		return string(b[i : i+40])
+	}
+	if render("") == render("\n# changed\n") {
+		t.Error("a changed engine.yaml left the pods' hash as it was")
+	}
+}

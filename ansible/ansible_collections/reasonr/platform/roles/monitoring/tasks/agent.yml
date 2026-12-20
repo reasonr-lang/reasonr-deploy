@@ -1,0 +1,70 @@
+---
+# The monitoring's agent on an engine host (Linux services): an
+# OpenTelemetry collector reads the engine's units from journald and sends
+# the records by OTLP to the monitoring's collector, which keeps them in
+# OpenSearch — the host's journal is its own, as a Kubernetes node's logs
+# are the DaemonSet's.
+- name: The agent's user
+  ansible.builtin.user:
+    name: reasonr-mon
+    system: true
+    groups: [systemd-journal]
+    append: true
+    create_home: false
+    shell: /usr/sbin/nologin
+  become: true
+
+- name: The agent's directory
+  ansible.builtin.file:
+    path: /opt/reasonr/monitoring-agent
+    state: directory
+    owner: reasonr-mon
+    mode: "0755"
+  become: true
+
+- name: The collector
+  ansible.builtin.unarchive:
+    src: "{{ monitoring_archives.collector }}"
+    dest: /opt/reasonr/monitoring-agent
+    remote_src: true
+    creates: /opt/reasonr/monitoring-agent/otelcol-contrib
+  become: true
+
+- name: The agent's pipeline
+  ansible.builtin.template:
+    src: collector-agent.yaml.j2
+    dest: /opt/reasonr/monitoring-agent/collector.yaml
+    mode: "0644"
+  become: true
+  register: monitoring_agent_config
+
+- name: The agent's unit
+  ansible.builtin.copy:
+    dest: /etc/systemd/system/reasonr-monitoring-agent.service
+    mode: "0644"
+    content: |
+      [Unit]
+      Description=ReasonR monitoring: the agent (the engine's logs from journald)
+      After=network-online.target
+      Wants=network-online.target
+
+      [Service]
+      User=reasonr-mon
+      ExecStart=/opt/reasonr/monitoring-agent/otelcol-contrib --config=/opt/reasonr/monitoring-agent/collector.yaml
+      Restart=always
+      RestartSec=5
+
+      [Install]
+      WantedBy=multi-user.target
+  become: true
+  register: monitoring_agent_unit
+
+- name: The agent running
+  ansible.builtin.systemd_service:
+    name: reasonr-monitoring-agent
+    # Restarted on every play: journalctl follows the units by the names
+    # there are when it starts, and a release may add a process.
+    state: restarted
+    enabled: true
+    daemon_reload: true
+  become: true

@@ -1,0 +1,44 @@
+---
+- name: The presidio's directory
+  ansible.builtin.file:
+    path: /opt/reasonr/presidio
+    state: directory
+    mode: "0750"
+  become: true
+
+- name: The presidio's Compose project
+  ansible.builtin.template:
+    src: compose.yaml.j2
+    dest: /opt/reasonr/presidio/compose.yaml
+    mode: "0640"
+  become: true
+
+- name: The presidio up, healthy
+  when: reasonr_presidio.instances | default(1) | int == 1
+  community.docker.docker_compose_v2:
+    project_src: /opt/reasonr/presidio
+    state: present
+    remove_orphans: true
+    wait: true
+    wait_timeout: 600
+  become: true
+
+- name: The presidio in several instances
+  when: reasonr_presidio.instances | default(1) | int > 1
+  block:
+    - name: The proxy
+      ansible.builtin.include_tasks: "{{ role_path }}/../balancer/tasks/proxy.yml"
+      vars:
+        part: presidio
+        proxy: {name: presidio, mode: http, port: 3000, check: /health, check_port: 3000, inter: 1s, fall: 2, rise: 2, servers: "{{ range(1, reasonr_presidio.instances + 1) | map('string') | map('regex_replace', '^', 'presidio-') | list }}"}
+    - name: The proxy up, the instances no longer in the project removed
+      community.docker.docker_compose_v2:
+        project_src: /opt/reasonr/presidio
+        services: [proxy]
+        state: present
+        remove_orphans: true
+      become: true
+    - name: The changed instances, one at a time
+      ansible.builtin.include_tasks: "{{ role_path }}/../balancer/tasks/instance.yml"
+      vars: {part: presidio, service: "presidio-{{ item }}"}
+      loop: "{{ range(1, reasonr_presidio.instances + 1) | list }}"

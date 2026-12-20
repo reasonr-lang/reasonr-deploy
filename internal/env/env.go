@@ -34,7 +34,7 @@ type Environment struct {
 	Deploy   string   `yaml:"deploy"`
 	Artifact Artifact `yaml:"artifact"`
 	Engine   Engine   `yaml:"engine"`
-	// Dependencies by name: postgres, mongodb, clickhouse, kafka, vault, keycloak, s3, monitoring.
+	// Dependencies by name: postgres, mongodb, clickhouse, kafka, vault, keycloak, s3, presidio, monitoring.
 	Dependencies map[string]*Dependency `yaml:"dependencies"`
 	// Services are the product's own processes beside the engine: the
 	// integrations' image, by name.
@@ -105,14 +105,20 @@ type Artifact struct {
 	// Entrypoint is the engine's binary in the archive (the image's
 	// entry point); /reasonrd by default.
 	Entrypoint string `yaml:"entrypoint"`
-	// Model is the model's sources the engine compiles at start, until it
-	// starts from a built program (roadmap item 34.1); relative to the
-	// platform.
+	// Model is the model's sources, relative to the platform: the engine's
+	// image holds their program (reasonr build -o), or the sources when
+	// the tenants use several models.
 	Model string `yaml:"model"`
 	// Files are images saved by docker save, loaded on the hosts where no
 	// registry is reached (a local virtual machine); relative to the
 	// platform.
 	Files []string `yaml:"files"`
+	// Compiled is the engine's build manifest (reasonr-build), relative to
+	// the platform: the image's engine (Entrypoint) is built anew with the
+	// model's program compiled to Go (compiler plan 0055), its logic
+	// machine code, the model file beside it with no code for the
+	// interpreter. "" — the engine runs the program as it is.
+	Compiled string `yaml:"compiled"`
 }
 
 // Engine is how the engine runs.
@@ -167,6 +173,12 @@ type Migration struct {
 	// writes wait until it commits on a table of more rows (reasonrd
 	// migrate --plan --refuse-rows): such a change is split over releases.
 	RefuseRows int64 `yaml:"refuseRows"`
+	// Stopped makes a release's migration with the engine stopped: every
+	// engine process stops, reasonrd migrate --stopped runs, the new
+	// release starts. A change the previous release cannot read while it
+	// still runs (a field that becomes @sensitive, E1109) then takes one
+	// release instead of two, with downtime. Compose and Linux services.
+	Stopped bool `yaml:"stopped"`
 }
 
 // Dependency is a part the engine needs and where it is placed.

@@ -46,6 +46,8 @@ var Supported = map[string][]string{
 	"s3":         {"1"},
 	// The monitoring stack's own version: its parts' versions pinned together.
 	"monitoring": {"1"},
+	// Presidio's analyzer (compiler plan 0054), its NLP models in the image.
+	"presidio": {"2"},
 }
 
 // Servers are the implementations a dependency may name.

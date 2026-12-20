@@ -45,6 +45,8 @@ var Ports = map[string]int{
 	"engine":     8080,
 	// The monitoring's OpenTelemetry collector: the engine's traces by OTLP over HTTP.
 	"monitoring": 4318,
+	// Presidio's analyzer (compiler plan 0054): POST /analyze.
+	"presidio": 5002, // the analyzer listens on 3000 in its image; 3000 is Grafana's on a monitoring host
 }
 
 // Secret is a reference in secrets.yaml: the value comes from the
@@ -310,9 +312,13 @@ func ExtraHosts(e *env.Environment) []string {
 // Process is one of the engine's processes on a host: a role, or one
 // instance of an api role behind the balancer, each on a port of its own.
 type Process struct {
-	Name     string `yaml:"name"`     // engine-api-1: the Compose service and the unit (reasonr-<name>)
-	Roles    string `yaml:"roles"`    // --roles; "all" — every role
-	Listen   string `yaml:"listen"`   // --listen; "" — the configuration's address
+	Name   string `yaml:"name"`   // engine-api-1: the Compose service and the unit (reasonr-<name>)
+	Roles  string `yaml:"roles"`  // --roles; "all" — every role
+	Listen string `yaml:"listen"` // --listen; "" — the configuration's address
+	// Metrics is its --metrics-listen on Linux services, where the
+	// processes of a host share its ports: telemetry.metrics.listen's port
+	// plus its number; "" — the configuration's.
+	Metrics  string `yaml:"metrics"`
 	Port     int    `yaml:"port"`     // where its /readyz answers on the host
 	API      bool   `yaml:"api"`      // it serves the API
 	Replicas int    `yaml:"replicas"` // Compose's replicas of a role that does not serve the API
@@ -388,6 +394,14 @@ func Processes(e *env.Environment) []Process {
 					out[j].Env = map[string]string{}
 				}
 				out[j].Env["REASONR_GATEWAY_API"] = fmt.Sprintf("http://engine:%d", Ports["engine"])
+			}
+		}
+	}
+	if e.Deploy == env.Systemd {
+		config, _ := os.ReadFile(e.ConfigFile())
+		if mp := MetricsPort(config); mp > 0 {
+			for k := range out {
+				out[k].Metrics = fmt.Sprintf(":%d", mp+k)
 			}
 		}
 	}
@@ -579,12 +593,13 @@ func Ansible(e *env.Environment, out string) ([]string, error) {
 		envVars["REASONR_MEMBERS"] = m
 	}
 	procs := Processes(e)
-	refuse := int64(0)
+	refuse, stopped := int64(0), false
 	if m := e.Engine.Migration; m != nil {
-		refuse = m.RefuseRows
+		refuse, stopped = m.RefuseRows, m.Stopped
 	}
 	vars["reasonr_engine"] = map[string]any{
 		"refuse_rows": refuse,
+		"stopped":     stopped,
 		"env":         envVars,
 		"mode":        e.Deploy,
 		"processes":   procs,
@@ -697,7 +712,7 @@ func Ansible(e *env.Environment, out string) ([]string, error) {
 	// The playbook: Docker where a part runs in Compose, the dependencies,
 	// then Keycloak's realm and the engine, one host at a time.
 	// The S3 first: PostgreSQL archives its WAL there from its start.
-	order := []string{"s3", "postgres", "mongodb", "clickhouse", "kafka", "vault", "keycloak", "monitoring"}
+	order := []string{"s3", "postgres", "mongodb", "clickhouse", "kafka", "vault", "keycloak", "presidio", "monitoring"}
 	var plays []map[string]any
 	if e.Deploy == env.Systemd || hostedOnly {
 		plays = append(plays, map[string]any{
@@ -753,6 +768,16 @@ func Ansible(e *env.Environment, out string) ([]string, error) {
 			"hosts":  "reasonr_engine",
 			"serial": 1,
 			"roles":  []string{"reasonr.platform.engine"},
+		})
+	}
+	if d := e.Dependencies["monitoring"]; d != nil && d.Placement == env.Systemd && e.Deploy == env.Systemd {
+		// The monitoring's agents on the engine's hosts: their journald is
+		// theirs (roles/monitoring/tasks/agent.yml); after the engine, whose
+		// units they follow by the names there are when they start.
+		plays = append(plays, map[string]any{
+			"name":  "the monitoring's agents",
+			"hosts": "reasonr_engine",
+			"tasks": []any{map[string]any{"ansible.builtin.include_role": map[string]any{"name": "reasonr.platform.monitoring", "tasks_from": "agent"}}},
 		})
 	}
 	// A kind's own steps after the rollout (engine.after), once every host
@@ -932,6 +957,15 @@ func monitoringVars(e *env.Environment, d *env.Dependency, v map[string]any) {
 			continue
 		}
 		addr := e.Inventory.Hosts[h].Address
+		if mp > 0 && e.Deploy == env.Systemd {
+			// Each process of the host at its own metrics port (Process.Metrics).
+			for _, p := range Processes(e) {
+				if p.Metrics != "" && (len(p.Hosts) == 0 || slices.Contains(p.Hosts, h)) {
+					targets = append(targets, addr+p.Metrics)
+				}
+			}
+			continue
+		}
 		if mp > 0 {
 			targets = append(targets, fmt.Sprintf("%s:%d", addr, mp))
 			continue

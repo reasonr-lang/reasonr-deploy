@@ -1,9 +1,13 @@
 # {{ ansible_managed }}
 # The engine's traces by OTLP and its units' logs from journald, into
 # OpenSearch: an index a day for each (the retention deletes the old ones).
+{% set local = inventory_hostname in groups['reasonr_engine'] | default([]) %}
 receivers:
   otlp:
     protocols: {http: {endpoint: "0.0.0.0:4318"}}
+{% if local %}
+  # The engine's units of this host too; the other hosts' agents send
+  # theirs by OTLP.
   journald:
     units: ["reasonr-engine*"]
     start_at: end
@@ -21,6 +25,7 @@ receivers:
         if: 'body matches "^\\s*\\{"'
         severity:
           parse_from: attributes.level
+{% endif %}
 processors:
   batch: {timeout: 2s}
 exporters:
@@ -35,4 +40,4 @@ exporters:
 service:
   pipelines:
     traces: {receivers: [otlp], processors: [batch], exporters: [opensearch/traces]}
-    logs: {receivers: [journald, otlp], processors: [batch], exporters: [opensearch/logs]}
+    logs: {receivers: [{{ 'journald, ' if local else '' }}otlp], processors: [batch], exporters: [opensearch/logs]}

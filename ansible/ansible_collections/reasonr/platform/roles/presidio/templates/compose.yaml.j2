@@ -1,0 +1,29 @@
+# {{ ansible_managed }}
+# Presidio's analyzer (compiler plan 0054): its NLP models in the image,
+# no state; the engine's egress guard calls POST /analyze.
+{% set n = reasonr_presidio.instances | default(1) | int %}
+name: reasonr-presidio
+{% macro presidio(name) %}
+  {{ name }}:
+    image: mcr.microsoft.com/presidio-analyzer:{{ reasonr_presidio.version }}
+    restart: unless-stopped
+    environment:
+      PORT: "3000"
+{% if n == 1 %}
+    ports: ["5002:3000"]
+{% endif %}
+    healthcheck: {test: ["CMD-SHELL", "python -c \"import urllib.request; urllib.request.urlopen('http://127.0.0.1:3000/health')\""], interval: 5s, retries: 120}
+{% endmacro %}
+services:
+{% if n > 1 %}
+{% for i in range(1, n + 1) %}
+{{ presidio('presidio-' ~ i) }}
+{%- endfor %}
+  proxy:
+    image: haproxy:{{ reasonr_proxy_version | default('3.2') }}
+    restart: unless-stopped
+    ports: ["5002:3000"]
+    volumes: ["./proxy:/usr/local/etc/haproxy:ro"]
+{% else %}
+{{ presidio('presidio') }}
+{%- endif %}
