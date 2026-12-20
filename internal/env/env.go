@@ -34,7 +34,7 @@ type Environment struct {
 	Deploy   string   `yaml:"deploy"`
 	Artifact Artifact `yaml:"artifact"`
 	Engine   Engine   `yaml:"engine"`
-	// Dependencies by name: postgres, mongodb, clickhouse, kafka, vault, keycloak, s3, monitoring.
+	// Dependencies by name: postgres, mongodb, clickhouse, kafka, vault, keycloak, s3, presidio, monitoring.
 	Dependencies map[string]*Dependency `yaml:"dependencies"`
 	// Services are the product's own processes beside the engine: the
 	// integrations' image, by name.

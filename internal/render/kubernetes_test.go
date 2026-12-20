@@ -518,3 +518,25 @@ func TestKubernetesRestoreAnalytics(t *testing.T) {
 		t.Errorf("the restored namespace has no ClickHouse of its own: %v", err)
 	}
 }
+
+// TestKubernetesPresidio: the egress guard's recognizer as a Deployment and
+// its Service at the port the engine reaches (compiler plan 0054).
+func TestKubernetesPresidio(t *testing.T) {
+	e, err := env.Load("../check/testdata/platform", "egress-k8s")
+	if err != nil {
+		t.Fatal(err)
+	}
+	out := t.TempDir()
+	if _, err := Kubernetes(e, out, GitOps{Repo: "https://git.example.com/acme/gitops", Path: "egress"}); err != nil {
+		t.Fatal(err)
+	}
+	data, err := os.ReadFile(filepath.Join(out, "env/20-presidio.yaml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{"kind: Deployment", "mcr.microsoft.com/presidio-analyzer:2.2", "replicas: 2", "path: /health", "kind: Service", "port: 3000"} {
+		if !strings.Contains(string(data), want) {
+			t.Errorf("no %q in the presidio:\n%s", want, data)
+		}
+	}
+}

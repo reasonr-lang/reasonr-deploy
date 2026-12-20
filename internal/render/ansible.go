@@ -45,6 +45,8 @@ var Ports = map[string]int{
 	"engine":     8080,
 	// The monitoring's OpenTelemetry collector: the engine's traces by OTLP over HTTP.
 	"monitoring": 4318,
+	// Presidio's analyzer (compiler plan 0054): POST /analyze.
+	"presidio": 3000,
 }
 
 // Secret is a reference in secrets.yaml: the value comes from the
@@ -697,7 +699,7 @@ func Ansible(e *env.Environment, out string) ([]string, error) {
 	// The playbook: Docker where a part runs in Compose, the dependencies,
 	// then Keycloak's realm and the engine, one host at a time.
 	// The S3 first: PostgreSQL archives its WAL there from its start.
-	order := []string{"s3", "postgres", "mongodb", "clickhouse", "kafka", "vault", "keycloak", "monitoring"}
+	order := []string{"s3", "postgres", "mongodb", "clickhouse", "kafka", "vault", "keycloak", "presidio", "monitoring"}
 	var plays []map[string]any
 	if e.Deploy == env.Systemd || hostedOnly {
 		plays = append(plays, map[string]any{

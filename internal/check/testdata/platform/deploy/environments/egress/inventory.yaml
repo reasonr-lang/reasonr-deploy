@@ -1,0 +1,2 @@
+hosts:
+  app1: {address: 192.168.5.15, user: ubuntu, os: debian-13}

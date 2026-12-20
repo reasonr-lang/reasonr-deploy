@@ -249,3 +249,32 @@ func TestGateway(t *testing.T) {
 		}
 	}
 }
+
+// TestAnsiblePresidio: the egress guard's recognizer in Compose, two
+// instances behind its proxy (compiler plan 0054).
+func TestAnsiblePresidio(t *testing.T) {
+	e, err := env.Load("../check/testdata/platform", "egress")
+	if err != nil {
+		t.Fatal(err)
+	}
+	out := t.TempDir()
+	if _, err := Ansible(e, out); err != nil {
+		t.Fatal(err)
+	}
+	vars, err := os.ReadFile(filepath.Join(out, "group_vars/all.yml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	site, err := os.ReadFile(filepath.Join(out, "site.yml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{"presidio: presidio:3000", "instances: 2"} {
+		if !strings.Contains(string(vars), want) {
+			t.Errorf("no %q in the variables:\n%s", want, vars)
+		}
+	}
+	if !strings.Contains(string(site), "reasonr.platform.presidio") {
+		t.Errorf("no presidio play:\n%s", site)
+	}
+}

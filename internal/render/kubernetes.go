@@ -367,6 +367,25 @@ func Kubernetes(e *env.Environment, out string, g GitOps) ([]string, error) {
 			return nil, err
 		}
 	}
+	if d := e.Dependencies["presidio"]; d != nil && d.Placement == env.Kubernetes {
+		// Presidio's analyzer (compiler plan 0054): stateless, its NLP
+		// models in its image; the engine's egress guard calls it inside
+		// the cluster.
+		port := Ports["presidio"]
+		probe := map[string]any{"httpGet": map[string]any{"path": "/health", "port": port}, "periodSeconds": 5, "failureThreshold": 60}
+		c := map[string]any{"name": "presidio", "image": "mcr.microsoft.com/presidio-analyzer:" + d.Version,
+			"env":            []any{map[string]any{"name": "PORT", "value": strconv.Itoa(port)}},
+			"ports":          []any{map[string]any{"name": "http", "containerPort": port}},
+			"readinessProbe": probe, "startupProbe": probe,
+			"resources": map[string]any{"requests": map[string]any{"cpu": "250m", "memory": "1Gi"}, "limits": map[string]any{"memory": "2Gi"}}}
+		dep := map[string]any{"apiVersion": "apps/v1", "kind": "Deployment", "metadata": meta("presidio", -2),
+			"spec": map[string]any{"replicas": max(d.Instances, 1), "selector": map[string]any{"matchLabels": map[string]any{"app": "presidio"}},
+				"template": map[string]any{"metadata": map[string]any{"labels": map[string]any{"app": "presidio"}},
+					"spec": map[string]any{"containers": []any{c}}}}}
+		if err := write("env/20-presidio.yaml", dep, alias("presidio", port, map[string]any{"app": "presidio"}, -2)); err != nil {
+			return nil, err
+		}
+	}
 	if d := e.Dependencies["clickhouse"]; d != nil && d.Placement == env.Kubernetes {
 		// The analytics store (compiler plan 0047, A10): one server or a
 		// cluster of n that each keep the whole data set, Keeper on each;

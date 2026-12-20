@@ -1,0 +1,13 @@
+# The egress guard's recognizer on Kubernetes (compiler plan 0054).
+deploy: kubernetes
+artifact: {image: "ghcr.io/acme/acme-app:1.0.0"}
+engine:
+  config: ../egress/engine.yaml
+  env:
+    REASONR_DSN: "postgres://acme:${secrets.postgres-password}@${connections.postgres}/acme"
+    VAULT_TOKEN: "${secrets.vault-token}"
+dependencies:
+  postgres: {placement: kubernetes, version: "19"}
+  vault: {placement: kubernetes, version: "2.2"}
+  keycloak: {placement: kubernetes, version: "26.5"}
+  presidio: {placement: kubernetes, version: "2.2", instances: 2}
