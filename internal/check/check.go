@@ -44,6 +44,8 @@ var Supported = map[string][]string{
 	"vault":      {"1", "2"},
 	"keycloak":   {"26"},
 	"s3":         {"1"},
+	// The monitoring stack's own version: its parts' versions pinned together.
+	"monitoring": {"1"},
 }
 
 // Servers are the implementations a dependency may name.
@@ -175,6 +177,9 @@ func Environment(e *env.Environment, manifest string) []Problem {
 			if name == "clickhouse" {
 				clickhouse(e, d, config, errf)
 			}
+			if name == "monitoring" {
+				monitoring(e, d, errf)
+			}
 			if d.Instances > 1 {
 				switch min, ok := env.MinInstances[name]; {
 				case d.Placement != env.Compose && d.Placement != env.Kubernetes:
@@ -275,8 +280,8 @@ func Environment(e *env.Environment, manifest string) []Problem {
 			errf("engine.roles.%s: at least one process", role)
 		}
 		for _, r := range strings.Split(role, ",") {
-			if _, state := e.Engine.State[role]; r != "" && !state && !contains([]string{"api", "timers", "dispatch"}, strings.TrimSpace(r)) {
-				errf("engine.roles: %q is not a role: api, timers, dispatch, or one of engine.state", r)
+			if _, state := e.Engine.State[role]; r != "" && !state && !contains([]string{"api", "gateway", "timers", "dispatch"}, strings.TrimSpace(r)) {
+				errf("engine.roles: %q is not a role: api, gateway, timers, dispatch, or one of engine.state", r)
 			}
 		}
 	}
@@ -449,4 +454,27 @@ func cmpOr(a, b string) string {
 func atoi(s string) int {
 	n, _ := strconv.Atoi(strings.SplitN(s, ".", 2)[0])
 	return n
+}
+
+// monitoring checks the stack's files: the rule file and the dashboards
+// the platform makes from the model (reasonrd telemetry rules, dashboards).
+func monitoring(e *env.Environment, d *env.Dependency, errf func(string, ...any)) {
+	if d.Rules == "" {
+		errf("dependencies.monitoring: rules, the file reasonrd telemetry rules --model makes")
+	} else if _, err := os.Stat(e.Path(d.Rules)); err != nil {
+		errf("dependencies.monitoring.rules: %v (reasonrd telemetry rules --model makes it)", err)
+	}
+	if d.Dashboards != "" {
+		if fi, err := os.Stat(e.Path(d.Dashboards)); err != nil || !fi.IsDir() {
+			errf("dependencies.monitoring.dashboards: %s is not a directory (reasonrd telemetry dashboards --out makes it)", d.Dashboards)
+		}
+	}
+	if d.Alerts != "" {
+		if _, err := os.Stat(e.Path(d.Alerts)); err != nil {
+			errf("dependencies.monitoring.alerts: %v", err)
+		}
+	}
+	if d.Instances > 1 {
+		errf("dependencies.monitoring: one instance of the stack for now")
+	}
 }

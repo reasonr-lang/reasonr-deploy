@@ -160,6 +160,9 @@ func Kubernetes(e *env.Environment, out string, g GitOps) ([]string, error) {
 		apps = append(apps, app("vault", ns, -1, map[string]any{"repoURL": "https://helm.releases.hashicorp.com", "chart": "vault", "targetRevision": vaultChart,
 			"helm": map[string]any{"valuesObject": vaultValues(max(d.Instances, 1))}}))
 	}
+	if d := e.Dependencies["monitoring"]; d != nil && g.Preview == "" {
+		apps = append(apps, monitoringApps(e, d, app)...)
+	}
 	envApp := app("environment", ns, 0, map[string]any{"repoURL": g.Repo, "targetRevision": revision, "path": path("env")}, "SkipDryRunOnMissingResource=true", "RespectIgnoreDifferences=true")
 	if d := e.Dependencies["postgres"]; d != nil && d.Placement == env.Kubernetes {
 		// The selectors of postgres's Services: a major update's Job turns
@@ -523,13 +526,24 @@ func Kubernetes(e *env.Environment, out string, g GitOps) ([]string, error) {
 		roles = append(roles, r)
 	}
 	sort.Strings(roles)
+	engineConfig, _ := os.ReadFile(e.ConfigFile())
+	metricsPort := MetricsPort(engineConfig)
 	for _, r := range roles {
 		name := "engine-" + strings.ReplaceAll(r, ",", "-")
 		labels := map[string]any{"app": "engine", "role": strings.ReplaceAll(r, ",", "-")}
 		c := container("serve", "--roles", r)
-		c["ports"] = []any{map[string]any{"containerPort": Ports["engine"]}}
+		c["ports"] = []any{map[string]any{"name": "http", "containerPort": Ports["engine"]}}
+		if metricsPort > 0 {
+			c["ports"] = append(c["ports"].([]any), map[string]any{"name": "metrics", "containerPort": metricsPort})
+		}
 		if stateRole != "" {
 			c["env"] = append(slices.Clone(envs), map[string]any{"name": "REASONR_ROLE", "value": r})
+		}
+		if env.Gateway(r) {
+			// A gateway (compiler plan 0049) forwards its writes to the api
+			// role, behind the Service engine.
+			ce, _ := c["env"].([]any)
+			c["env"] = append(slices.Clone(ce), map[string]any{"name": "REASONR_GATEWAY_API", "value": fmt.Sprintf("http://engine:%d", Ports["engine"])})
 		}
 		probe := map[string]any{"httpGet": map[string]any{"path": "/readyz", "port": Ports["engine"]}, "periodSeconds": 5, "failureThreshold": 60}
 		c["readinessProbe"] = probe
@@ -567,8 +581,27 @@ func Kubernetes(e *env.Environment, out string, g GitOps) ([]string, error) {
 	// engine runs.
 	docs = append(docs, map[string]any{"apiVersion": "v1", "kind": "Service", "metadata": meta("engine", 0),
 		"spec": map[string]any{"selector": map[string]any{"app": "engine", "role": "api"}, "ports": []any{map[string]any{"name": "http", "port": Ports["engine"], "targetPort": Ports["engine"]}}}})
+	// The gateways' Service (compiler plan 0049): the live screens and the
+	// reads by it, apart from the processes that run commands.
+	for _, r := range roles {
+		if env.Gateway(r) {
+			docs = append(docs, map[string]any{"apiVersion": "v1", "kind": "Service", "metadata": meta("engine-gateway", 0),
+				"spec": map[string]any{"selector": map[string]any{"app": "engine", "role": strings.ReplaceAll(r, ",", "-")},
+					"ports": []any{map[string]any{"name": "http", "port": Ports["engine"], "targetPort": Ports["engine"]}}}})
+			break
+		}
+	}
 	if err := write("env/40-engine.yaml", docs...); err != nil {
 		return nil, err
+	}
+	if d := e.Dependencies["monitoring"]; d != nil {
+		mdocs, err := monitoringEnv(e, d, ns, meta, metricsPort)
+		if err != nil {
+			return nil, err
+		}
+		if err := write("env/50-monitoring.yaml", mdocs...); err != nil {
+			return nil, err
+		}
 	}
 
 	// A restore's last steps, before the engine takes traffic (§8): the

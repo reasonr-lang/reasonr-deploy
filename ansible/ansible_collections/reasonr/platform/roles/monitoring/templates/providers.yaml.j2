@@ -1,0 +1,4 @@
+# {{ ansible_managed }}
+apiVersion: 1
+providers:
+  - {name: reasonr, folder: ReasonR, type: file, allowUiUpdates: false, options: {path: "{{ monitoring_dir ~ '/dashboards' if monitoring_systemd | default(false) else '/var/lib/grafana/dashboards' }}"}}

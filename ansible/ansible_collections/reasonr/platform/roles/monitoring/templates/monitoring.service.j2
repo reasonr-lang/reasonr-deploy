@@ -1,0 +1,22 @@
+# {{ ansible_managed }}
+[Unit]
+Description=ReasonR monitoring: {{ item.name }}
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=reasonr-mon
+WorkingDirectory={{ monitoring_dir }}
+ExecStart={{ item.exec }}
+{% for k, v in (item.env | default({})).items() %}
+Environment="{{ k }}={{ v }}"
+{% endfor %}
+{% if item.limits | default(false) %}
+LimitNOFILE=65536
+LimitMEMLOCK=infinity
+{% endif %}
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

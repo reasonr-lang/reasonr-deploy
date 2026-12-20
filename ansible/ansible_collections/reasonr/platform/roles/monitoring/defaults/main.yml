@@ -1,0 +1,54 @@
+---
+# The parts of the monitoring stack, pinned together (its version 1,
+# compiler plan 0048, §7).
+monitoring_images:
+  prometheus: prom/prometheus:v3.17.0
+  alertmanager: prom/alertmanager:v0.35.1
+  grafana: grafana/grafana:13.2.8
+  opensearch: opensearchproject/opensearch:3.10.1
+  dashboards: opensearchproject/opensearch-dashboards:3.10.0
+  collector: otel/opentelemetry-collector-contrib:0.167.0
+monitoring_heap: 512m   # OpenSearch's
+monitoring_dir: /opt/reasonr/monitoring
+# Linux services: the parts' release archives, by the host's architecture.
+monitoring_arch: "{{ {'x86_64': 'amd64', 'aarch64': 'arm64'}[ansible_architecture] }}"
+monitoring_osarch: "{{ {'x86_64': 'x64', 'aarch64': 'arm64'}[ansible_architecture] }}"
+monitoring_versions:
+  prometheus: 3.17.0
+  alertmanager: 0.35.1
+  grafana: 13.2.8
+  opensearch: 3.10.1
+  dashboards: 3.10.0
+  collector: 0.167.0
+monitoring_archives:
+  prometheus: "https://github.com/prometheus/prometheus/releases/download/v{{ monitoring_versions.prometheus }}/prometheus-{{ monitoring_versions.prometheus }}.linux-{{ monitoring_arch }}.tar.gz"
+  alertmanager: "https://github.com/prometheus/alertmanager/releases/download/v{{ monitoring_versions.alertmanager }}/alertmanager-{{ monitoring_versions.alertmanager }}.linux-{{ monitoring_arch }}.tar.gz"
+  grafana: "https://dl.grafana.com/oss/release/grafana-{{ monitoring_versions.grafana }}.linux-{{ monitoring_arch }}.tar.gz"
+  opensearch: "https://artifacts.opensearch.org/releases/bundle/opensearch/{{ monitoring_versions.opensearch }}/opensearch-{{ monitoring_versions.opensearch }}-linux-{{ monitoring_osarch }}.tar.gz"
+  dashboards: "https://artifacts.opensearch.org/releases/bundle/opensearch-dashboards/{{ monitoring_versions.dashboards }}/opensearch-dashboards-{{ monitoring_versions.dashboards }}-linux-{{ monitoring_osarch }}.tar.gz"
+  collector: "https://github.com/open-telemetry/opentelemetry-collector-releases/releases/download/v{{ monitoring_versions.collector }}/otelcol-contrib_{{ monitoring_versions.collector }}_linux_{{ monitoring_arch }}.tar.gz"
+# The units of the Linux services' way: each part's command.
+monitoring_units:
+  - name: prometheus
+    exec: >-
+      {{ monitoring_dir }}/prometheus/prometheus --config.file={{ monitoring_dir }}/prometheus.yml
+      --storage.tsdb.path={{ monitoring_dir }}/data/prometheus --storage.tsdb.retention.time={{ reasonr_monitoring.retention.metrics }}
+      --web.enable-lifecycle --web.listen-address=:9090
+  - name: alertmanager
+    exec: >-
+      {{ monitoring_dir }}/alertmanager/alertmanager --config.file={{ monitoring_dir }}/alertmanager.yml
+      --storage.path={{ monitoring_dir }}/data/alertmanager --web.listen-address=:9093 --cluster.listen-address=
+  - name: opensearch
+    exec: "{{ monitoring_dir }}/opensearch/bin/opensearch"
+    env: {OPENSEARCH_JAVA_OPTS: "-Xms{{ monitoring_heap }} -Xmx{{ monitoring_heap }}", OPENSEARCH_PATH_CONF: "{{ monitoring_dir }}/opensearch/config"}
+    limits: true
+  - name: dashboards
+    exec: "{{ monitoring_dir }}/dashboards-app/bin/opensearch-dashboards"
+  - name: collector
+    exec: "{{ monitoring_dir }}/collector/otelcol-contrib --config={{ monitoring_dir }}/collector.yaml"
+  - name: grafana
+    exec: >-
+      {{ monitoring_dir }}/grafana-app/bin/grafana server --homepath={{ monitoring_dir }}/grafana-app
+      cfg:paths.data={{ monitoring_dir }}/data/grafana cfg:paths.plugins={{ monitoring_dir }}/data/grafana/plugins
+    env: {GF_SECURITY_ADMIN_PASSWORD: "{{ reasonr_secrets['grafana-password'] | default('admin') }}",
+      GF_DASHBOARDS_DEFAULT_HOME_DASHBOARD_PATH: "{{ monitoring_dir }}/dashboards/reasonr-environment.json"}

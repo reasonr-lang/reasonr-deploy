@@ -72,6 +72,21 @@
   loop: "{{ engine_processes }}"
   loop_control: {loop_var: process}
 
+# The product's own services beside the engine (the integrations): a
+# changed one recreated too, as the engine's processes are.
+- name: The changed services recreated
+  ansible.builtin.shell: |
+    f=/opt/reasonr/engine/compose.yaml
+    want=$(docker compose -f $f config --hash {{ item }} | awk '{print $2}')
+    have=$(docker inspect -f '{{ '{{' }} index .Config.Labels "com.docker.compose.config-hash" {{ '}}' }}' $(docker compose -f $f ps -q {{ item }}) 2>/dev/null)
+    [ "$want" = "$have" ] && exit 0
+    docker compose -f $f up -d --no-deps {{ item }}
+    echo recreated
+  loop: "{{ (reasonr_services | default({})).keys() | list }}"
+  register: service_recreated
+  changed_when: "'recreated' in service_recreated.stdout"
+  become: true
+
 - name: Flush the restarts
   ansible.builtin.meta: flush_handlers
 

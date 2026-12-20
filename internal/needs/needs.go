@@ -68,6 +68,10 @@ func Config(file string) (Set, error) {
 			Type   string `yaml:"type"`
 			Issuer string `yaml:"issuer"`
 		} `yaml:"auth"`
+		Telemetry *struct {
+			Metrics *struct{ Type string } `yaml:"metrics"`
+			Traces  *struct{ Type string } `yaml:"traces"`
+		} `yaml:"telemetry"`
 	}
 	if err := yaml.Unmarshal(data, &c); err != nil {
 		return nil, fmt.Errorf("%s: %v", file, err)
@@ -100,6 +104,16 @@ func Config(file string) (Set, error) {
 	for _, a := range c.Auth {
 		if a.Type == "oidc" && strings.Contains(a.Issuer, "/realms/") {
 			s.add("keycloak", "the sign-in (a Keycloak realm per tenant)")
+		}
+	}
+	// The monitoring stack watches an engine that serves its metrics or
+	// exports its traces (compiler plan 0048, §7).
+	if t := c.Telemetry; t != nil {
+		if t.Metrics != nil && t.Metrics.Type == "prometheus" {
+			s.add("monitoring", "the metrics")
+		}
+		if t.Traces != nil && t.Traces.Type == "otlp" {
+			s.add("monitoring", "the traces")
 		}
 	}
 	return s, nil

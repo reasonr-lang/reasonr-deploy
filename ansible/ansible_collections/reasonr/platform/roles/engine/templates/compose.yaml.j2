@@ -9,6 +9,10 @@ services:
     image: {{ reasonr_artifact.image }}
     restart: unless-stopped
     extra_hosts: {{ reasonr_extra_hosts | default([]) | to_json }}
+    # The monitoring finds the process and its metrics' port by its label,
+    # its logs by their tag (compiler plan 0048, §7).
+    labels: {reasonr.metrics: "{{ reasonr_engine.metrics_port | default(p.port) }}", reasonr.role: "{{ p.roles }}"}
+    logging: {driver: json-file, options: {labels: com.docker.compose.service, max-size: 50m, max-file: "3"}}
     command: ["serve", "--model", "/model", "--config", "/etc/reasonr/engine.yaml"{% if p.roles != 'all' %}, "--roles", "{{ p.roles }}"{% endif %}{% if p.listen %}, "--listen", "{{ p.listen }}"{% endif %}]
 {% set modules = [] %}
 {% for m in reasonr_modules | default([]) %}{% set _ = modules.append(m.path + '=/modules/' + loop.index0 | string) %}{% endfor %}
@@ -29,6 +33,7 @@ services:
   {{ name }}:
     image: {{ svc.image }}
     restart: unless-stopped
+    logging: {driver: json-file, options: {labels: com.docker.compose.service, max-size: 50m, max-file: "3"}}
     extra_hosts: {{ reasonr_extra_hosts | default([]) | to_json }}
 {% if svc.args %}
     command: {{ svc.args | to_json }}

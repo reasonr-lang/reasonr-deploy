@@ -46,6 +46,8 @@ engine:
   after: [[cluster, upgrade]]       # each with --config and --model
 ```
 
+**Gateways** (compiler plan 0049): `engine.roles: {api: 2, gateway: 2, "timers,dispatch": 1}` runs the `gateway` role apart — processes that hold the WebSockets and the live queries and serve the reads, and forward the writes to the engine (`REASONR_GATEWAY_API=http://engine:8080`). In Kubernetes their Service is `engine-gateway`; in Compose and on Linux services each listens at a port of its own. Point the clients' ingress at the gateways, and give the environment a notification hub every instance reads (`notifications.hub`: `postgres` or `kafka`).
+
 In the Compose way every container resolves the dependencies by their names (`postgres`, `vault`, `keycloak`, `s3`) and the environment's domains through `extra_hosts`, so an environment's `engine.yaml` names them the same on any host.
 
 ## Applying
@@ -89,6 +91,15 @@ analytics: {type: clickhouse, addr_env: REASONR_CLICKHOUSE_ADDR, user: reasonr, 
 ```
 
 Its servers restart one at a time, each answering before the next (a changed configuration rolls the StatefulSet). It has no backups: its rows are rebuilt from the event store (`reasonrd analytics rebuild`). A restore gives the restored environment a ClickHouse of its own, empty — in Compose a server of the restore's project (a cluster's configuration on that one server), in Kubernetes the restored namespace's — and rebuilds its analytics before the engine takes traffic; the environment's own ClickHouse is never written. A restore beside on Linux services refuses an environment with ClickHouse for now.
+
+**The monitoring** (compiler plan 0048): the dependency `monitoring` places Prometheus, Alertmanager, Grafana, OpenSearch with its dashboards and the OpenTelemetry collector beside an environment whose engine serves its metrics or exports its traces, with the rule file and the dashboards the platform makes from the model (`reasonrd telemetry rules`, `dashboards`):
+
+```yaml
+monitoring: {placement: compose, version: "1", hosts: [app1], rules: .deploy/monitoring/rules.yaml,
+  dashboards: .deploy/monitoring/dashboards, alerts: deploy/alertmanager.yaml, retention: {metrics: 15d, logs: 7d, traces: 3d}}
+```
+
+In Compose Prometheus finds the engine's processes by their containers' labels (the dispatch's and the timers' too, which publish no port) and the collector reads their logs from Docker; on Linux services the parts run from their release archives as units, Prometheus scrapes every engine process at its address and the collector reads the engine's units from journald; in Kubernetes kube-prometheus-stack, OpenSearch and the collector are Applications in `reasonr-monitoring`, and the environment brings its PodMonitor, PrometheusRule and dashboards' ConfigMaps (`placement: managed`, a cluster's own stack: only those). The engine sends its traces to `${connections.monitoring}` (`http://monitoring:4318`); OpenSearch keeps the logs and the traces an index a day, deleted past their retention; `alerts` is Alertmanager's configuration with the operator's receivers.
 
 ## Backups and restores
 
