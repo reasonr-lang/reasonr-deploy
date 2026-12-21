@@ -14,8 +14,8 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/tycheg/reasonr-deploy/internal/env"
-	"github.com/tycheg/reasonr-deploy/internal/needs"
+	"github.com/reasonr-lang/reasonr-deploy/internal/env"
+	"github.com/reasonr-lang/reasonr-deploy/internal/needs"
 )
 
 // refRe is a reference in engine.env: ${connections.x} or ${secrets.y}.

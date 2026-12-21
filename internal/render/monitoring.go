@@ -9,7 +9,7 @@ import (
 
 	"gopkg.in/yaml.v3"
 
-	"github.com/tycheg/reasonr-deploy/internal/env"
+	"github.com/reasonr-lang/reasonr-deploy/internal/env"
 )
 
 // The monitoring stack in Kubernetes (compiler plan 0048, §7): the

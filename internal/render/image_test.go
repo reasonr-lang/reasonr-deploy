@@ -6,7 +6,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/tycheg/reasonr-deploy/internal/env"
+	"github.com/reasonr-lang/reasonr-deploy/internal/env"
 )
 
 // TestImageExtension: the image holds the program of the one model the
@@ -77,7 +77,7 @@ func TestAppContextCompiled(t *testing.T) {
 	root := t.TempDir()
 	for name, body := range map[string]string{
 		"engine.yaml":            "tenants:\n  default: {}\n",
-		"engine/components.yaml": "module: example.com/acme/engine\nengine: github.com/tycheg/reasonr-engine v0.7.11\n",
+		"engine/components.yaml": "module: example.com/acme/engine\nengine: github.com/reasonr-lang/reasonr-engine v0.7.11\n",
 	} {
 		if err := os.MkdirAll(filepath.Dir(filepath.Join(root, name)), 0o755); err != nil {
 			t.Fatal(err)
@@ -107,7 +107,7 @@ func TestAppContextCompiled(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, want := range []string{
-		"RUN go install github.com/tycheg/reasonr-engine/cmd/reasonr-build@v0.7.11\n",
+		"RUN go install github.com/reasonr-lang/reasonr-engine/cmd/reasonr-build@v0.7.11\n",
 		"reasonr-build -f components.yaml --compiled compiled -o /engine\n",
 		"FROM acme-engine:1.0.0\nCOPY --from=build /engine /acme-engine\nCOPY model.rrm /model.rrm\n",
 	} {

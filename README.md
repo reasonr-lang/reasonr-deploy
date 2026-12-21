@@ -1,6 +1,6 @@
 # reasonr-deploy
 
-Delivering a product on ReasonR ([plan 0042](https://github.com/tycheg/reasonr-compiler/blob/main/docs/plans/0042-delivery.md)): an environment is described once, in the platform's `deploy/`, and deployed one of three ways — Kubernetes with GitOps, an Ansible collection with Docker Compose, the same collection with Linux services — for the engine and every dependency, joined only by connections.
+Delivering a product on ReasonR ([plan 0042](https://github.com/reasonr-lang/reasonr-compiler/blob/main/docs/plans/0042-delivery.md)): an environment is described once, in the platform's `deploy/`, and deployed one of three ways — Kubernetes with GitOps, an Ansible collection with Docker Compose, the same collection with Linux services — for the engine and every dependency, joined only by connections.
 
 | | What it is |
 |---|---|
@@ -75,7 +75,7 @@ kubectl apply -f <gitops>/staging-k8s/argocd/root.yaml
 
 A product's CI calls them; `reasonr new --ci github|gitlab` writes the calls. They rely on the parts' Makefiles: `make tools` installs the framework's tools, `make check` checks the part, the platform's `make deps` checks out the parts it pins.
 
-| | GitHub (`uses: tycheg/reasonr-deploy/.github/workflows/<name>.yml@vX.Y.Z`) | GitLab (`component: $CI_SERVER_FQDN/<group>/reasonr-deploy/<name>@vX.Y.Z`, or `include: remote` of `templates/<name>.yml`) |
+| | GitHub (`uses: reasonr-lang/reasonr-deploy/.github/workflows/<name>.yml@vX.Y.Z`) | GitLab (`component: $CI_SERVER_FQDN/<group>/reasonr-deploy/<name>@vX.Y.Z`, or `include: remote` of `templates/<name>.yml`) |
 |---|---|---|
 | `model` | the model's checks; in a pull request only the tests the change may affect (`--affected`) | the same |
 | `platform` | the tools, the parts, `make check`; on main the image pushed by digest with its SBOM and provenance, signed by cosign | the checks |
@@ -114,7 +114,7 @@ The restore keeps three rules (plan 0042 §8): every store to one point — the 
 
 ## Updating the framework
 
-`renovate/default.json` is Renovate's preset for a product (`extends: ["github>tycheg/reasonr-deploy//renovate/default"]`): every pin of a ReasonR release — the Makefiles' tools, the manifests' modules, `reasonr.yaml`'s requires, the npm packages, the pipelines' versions — moved together in one merge request per repository, merged by the pipeline when it passes. A self-hosted Renovate also runs `go mod tidy`, `reasonr mod download` and `reasonr fmt --migrate` on the branch.
+`renovate/default.json` is Renovate's preset for a product (`extends: ["github>reasonr-lang/reasonr-deploy//renovate/default"]`): every pin of a ReasonR release — the Makefiles' tools, the manifests' modules, `reasonr.yaml`'s requires, the npm packages, the pipelines' versions — moved together in one merge request per repository, merged by the pipeline when it passes. A self-hosted Renovate also runs `go mod tidy`, `reasonr mod download` and `reasonr fmt --migrate` on the branch.
 
 ## Stages
 

@@ -1,6 +1,6 @@
 {
   "$schema": "https://docs.renovatebot.com/renovate-schema.json",
-  "description": "ReasonR's preset (plan 0042 §7): every pin of a ReasonR release moved together, one merge request per part, merged by the pipeline when green. extends: [\"github>tycheg/reasonr-deploy//renovate/default\"] (on GitLab with GITHUB_COM_TOKEN, or local> of a mirror). Self-hosted Renovate runs the postUpgradeTasks (allowedCommands): the sums and the syntax a release replaces.",
+  "description": "ReasonR's preset (plan 0042 §7): every pin of a ReasonR release moved together, one merge request per part, merged by the pipeline when green. extends: [\"github>reasonr-lang/reasonr-deploy//renovate/default\"] (on GitLab with GITHUB_COM_TOKEN, or local> of a mirror). Self-hosted Renovate runs the postUpgradeTasks (allowedCommands): the sums and the syntax a release replaces.",
   "customManagers": [
     {
       "customType": "regex",
@@ -17,7 +17,7 @@
         "(?m)^VERSION \\?= (?<currentValue>v\\d+\\.\\d+\\.\\d+)$"
       ],
       "depNameTemplate": "reasonr",
-      "packageNameTemplate": "tycheg/reasonr-compiler",
+      "packageNameTemplate": "reasonr-lang/reasonr-compiler",
       "datasourceTemplate": "github-tags"
     },
     {
@@ -30,7 +30,7 @@
         "ARG (?:REASONR_BUILD|VERSION)=(?<currentValue>v\\d+\\.\\d+\\.\\d+)"
       ],
       "depNameTemplate": "reasonr",
-      "packageNameTemplate": "tycheg/reasonr-engine",
+      "packageNameTemplate": "reasonr-lang/reasonr-engine",
       "datasourceTemplate": "github-tags"
     },
     {
@@ -65,12 +65,12 @@
         "/(^|/)\\.gitlab-ci\\.yml$/"
       ],
       "matchStrings": [
-        "tycheg/reasonr-deploy/\\.github/workflows/[a-z]+\\.yml@(?<currentValue>v\\d+\\.\\d+\\.\\d+)",
+        "reasonr-lang/reasonr-deploy/\\.github/workflows/[a-z]+\\.yml@(?<currentValue>v\\d+\\.\\d+\\.\\d+)",
         "deploy-ref: \"?(?<currentValue>v\\d+\\.\\d+\\.\\d+)",
         "reasonr-deploy/(?:model|platform|promote|deploy)@(?<currentValue>v\\d+\\.\\d+\\.\\d+)"
       ],
       "depNameTemplate": "reasonr",
-      "packageNameTemplate": "tycheg/reasonr-deploy",
+      "packageNameTemplate": "reasonr-lang/reasonr-deploy",
       "datasourceTemplate": "github-tags"
     }
   ],

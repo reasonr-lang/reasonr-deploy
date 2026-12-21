@@ -10,7 +10,7 @@ spec:
     image:
       default: golang:1.27.4
     deploy-repo:
-      default: https://github.com/tycheg/reasonr-deploy.git
+      default: https://github.com/reasonr-lang/reasonr-deploy.git
     deploy-ref:
       default: main
     platform:

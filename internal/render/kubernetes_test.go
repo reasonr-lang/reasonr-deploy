@@ -7,7 +7,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/tycheg/reasonr-deploy/internal/env"
+	"github.com/reasonr-lang/reasonr-deploy/internal/env"
 )
 
 // TestKubernetes: Argo CD starts from the root, which syncs an Application

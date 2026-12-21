@@ -14,7 +14,7 @@ import (
 
 	"gopkg.in/yaml.v3"
 
-	"github.com/tycheg/reasonr-deploy/internal/env"
+	"github.com/reasonr-lang/reasonr-deploy/internal/env"
 )
 
 // GitOps is where Argo CD reads the rendered environment: the repository,
@@ -888,7 +888,7 @@ func compiledDockerfile(e *env.Environment) (string, error) {
 	entry := cmpOr(e.Artifact.Entrypoint, "/reasonrd")
 	var b strings.Builder
 	fmt.Fprintf(&b, "# syntax=docker/dockerfile:1\n# The engine's image of %s: %s with its engine built anew with the model's\n# program compiled to Go, and the model file (reasonr-deploy image).\n", e.Name, e.Artifact.Image)
-	fmt.Fprintf(&b, "FROM golang:%s AS build\nRUN go install github.com/tycheg/reasonr-engine/cmd/reasonr-build@%s\nWORKDIR /build\nCOPY components.yaml ./\nCOPY compiled ./compiled\n", goVersion, version)
+	fmt.Fprintf(&b, "FROM golang:%s AS build\nRUN go install github.com/reasonr-lang/reasonr-engine/cmd/reasonr-build@%s\nWORKDIR /build\nCOPY components.yaml ./\nCOPY compiled ./compiled\n", goVersion, version)
 	b.WriteString("RUN CGO_ENABLED=0 reasonr-build -f components.yaml --compiled compiled -o /engine\n\n")
 	fmt.Fprintf(&b, "FROM %s\nCOPY --from=build /engine %s\nCOPY model.rrm /model.rrm\n", e.Artifact.Image, entry)
 	return b.String(), nil

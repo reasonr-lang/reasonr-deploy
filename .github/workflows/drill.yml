@@ -9,7 +9,7 @@ name: drill
 #   on: { schedule: [{ cron: "0 4 1 * *" }] }
 #   jobs:
 #     drill:
-#       uses: tycheg/reasonr-deploy/.github/workflows/drill.yml@v0.7.11
+#       uses: reasonr-lang/reasonr-deploy/.github/workflows/drill.yml@v0.7.11
 #       with: { deploy-ref: v0.7.11, environment: staging-k8s, gitops: "${{ vars.GITOPS }}" }
 #       secrets: { gitops-token: "${{ secrets.GITOPS_TOKEN }}", kubeconfig: "${{ secrets.KUBECONFIG }}", probe-password: "${{ secrets.PROBE_PASSWORD }}" }
 
@@ -44,7 +44,7 @@ jobs:
       - uses: actions/checkout@v7
       - uses: actions/checkout@v7
         with:
-          repository: tycheg/reasonr-deploy
+          repository: reasonr-lang/reasonr-deploy
           ref: ${{ inputs.deploy-ref }}
           path: .reasonr-deploy
       - uses: actions/setup-go@v7

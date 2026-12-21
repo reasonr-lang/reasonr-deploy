@@ -6,7 +6,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/tycheg/reasonr-deploy/internal/env"
+	"github.com/reasonr-lang/reasonr-deploy/internal/env"
 )
 
 // platform copies testdata/platform and applies edits to its staging

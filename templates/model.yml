@@ -3,9 +3,9 @@
 # request only the tests the change may affect. A model's .gitlab-ci.yml:
 #
 #   include:
-#     - component: $CI_SERVER_FQDN/tycheg/reasonr-deploy/model@v0.7.7
+#     - component: $CI_SERVER_FQDN/reasonr-lang/reasonr-deploy/model@v0.7.7
 #   # or, on an instance without the catalog:
-#     - remote: https://raw.githubusercontent.com/tycheg/reasonr-deploy/v0.7.7/templates/model.yml
+#     - remote: https://raw.githubusercontent.com/reasonr-lang/reasonr-deploy/v0.7.7/templates/model.yml
 #       inputs: { deploy-ref: v0.7.7 }
 spec:
   inputs:
@@ -15,7 +15,7 @@ spec:
       default: golang:1.27.4
     deploy-repo:
       description: reasonr-deploy's repository (its scripts)
-      default: https://github.com/tycheg/reasonr-deploy.git
+      default: https://github.com/reasonr-lang/reasonr-deploy.git
     deploy-ref:
       default: main
     dir:
