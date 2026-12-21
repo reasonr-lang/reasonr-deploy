@@ -39,7 +39,7 @@ engine() { # the release in $1 built into $2/bin
     # A model's own engine (reasonrd.yaml) keeps its tests in memory: the
     # checks build it again with the PostgreSQL store of its version.
     if [ -f reasonrd.yaml ] && ! grep -q reasonr-postgres reasonrd.yaml; then
-      v=$(sed -n 's/^engine: github.com\/tycheg\/reasonr-engine //p' reasonrd.yaml)
+      v=$(sed -n 's/^engine: github.com\/reasonr-lang\/reasonr-engine //p' reasonrd.yaml)
       { cat reasonrd.yaml; echo "  - github.com/reasonr-lang/reasonr-postgres/src $v"; } > "$2/reasonrd.compat.yaml"
       cp "$2/reasonrd.compat.yaml" reasonrd.compat.yaml
       reasonr-build -f reasonrd.compat.yaml -o "$2/bin/reasonrd" >/dev/null

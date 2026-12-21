@@ -40,7 +40,7 @@
         "/(^|/)reasonr\\.yaml$/"
       ],
       "matchStrings": [
-        "github\\.com/(?<packageName>tycheg/[a-z0-9-]+): (?<currentValue>v\\d+\\.\\d+\\.\\d+)"
+        "github\\.com/(?<packageName>reasonr-lang/[a-z0-9-]+): (?<currentValue>v\\d+\\.\\d+\\.\\d+)"
       ],
       "depNameTemplate": "{{{packageName}}}",
       "datasourceTemplate": "github-tags"
@@ -52,7 +52,7 @@
         "/(^|/)(components|reasonrd)\\.yaml$/"
       ],
       "matchStrings": [
-        "github\\.com/(?<packageName>tycheg/[a-z0-9-]+)(?:/[a-z0-9/-]+)? (?<currentValue>v\\d+\\.\\d+\\.\\d+)"
+        "github\\.com/(?<packageName>reasonr-lang/[a-z0-9-]+)(?:/[a-z0-9/-]+)? (?<currentValue>v\\d+\\.\\d+\\.\\d+)"
       ],
       "datasourceTemplate": "github-tags",
       "depNameTemplate": "{{{packageName}}}"
@@ -79,9 +79,9 @@
       "description": "ReasonR moves as one: every pin of its release in one merge request",
       "matchPackageNames": [
         "reasonr",
-        "/^tycheg\\//",
-        "/^github\\.com\\/tycheg\\//",
-        "/^@tycheg\\/reasonr-/"
+        "/^reasonr-lang\\//",
+        "/^github\\.com\\/reasonr-lang\\//",
+        "/^@reasonr\\//"
       ],
       "groupName": "ReasonR",
       "groupSlug": "reasonr",
