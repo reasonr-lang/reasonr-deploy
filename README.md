@@ -1,5 +1,7 @@
 # reasonr-deploy
 
+[![CI](https://github.com/reasonr-lang/reasonr-deploy/actions/workflows/ci.yml/badge.svg)](https://github.com/reasonr-lang/reasonr-deploy/actions/workflows/ci.yml) [![coverage](https://img.shields.io/endpoint?url=https%3A%2F%2Fraw.githubusercontent.com%2Freasonr-lang%2Freasonr-site%2Fstatus%2Freasonr-deploy%2Fcoverage.json)](https://reasonr.dev/status/) [![tests](https://img.shields.io/endpoint?url=https%3A%2F%2Fraw.githubusercontent.com%2Freasonr-lang%2Freasonr-site%2Fstatus%2Freasonr-deploy%2Ftests.json)](https://reasonr.dev/status/) [![release](https://img.shields.io/github/v/tag/reasonr-lang/reasonr-deploy?filter=v*&label=release)](https://github.com/reasonr-lang/reasonr-deploy/tags) [![license](https://img.shields.io/badge/license-Apache--2.0-blue)](LICENSE) [![Go reference](https://pkg.go.dev/badge/github.com/reasonr-lang/reasonr-deploy.svg)](https://pkg.go.dev/github.com/reasonr-lang/reasonr-deploy)
+
 Delivering a product on ReasonR ([plan 0042](https://github.com/reasonr-lang/reasonr-compiler/blob/main/docs/plans/0042-delivery.md)): an environment is described once, in the platform's `deploy/`, and deployed one of three ways — Kubernetes with GitOps, an Ansible collection with Docker Compose, the same collection with Linux services — for the engine and every dependency, joined only by connections.
 
 | | What it is |
