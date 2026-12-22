@@ -1,4 +1,4 @@
-module github.com/tycheg/reasonr-deploy
+module github.com/reasonr-lang/reasonr-deploy
 
 go 1.27.4
 

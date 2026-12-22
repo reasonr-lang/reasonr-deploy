@@ -6,7 +6,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/tycheg/reasonr-deploy/internal/env"
+	"github.com/reasonr-lang/reasonr-deploy/internal/env"
 )
 
 // platform copies testdata/platform and applies edits to its staging
@@ -82,6 +82,12 @@ func TestProblems(t *testing.T) {
 		{"a dependency the engine uses, not deployed",
 			map[string]string{"environment.yaml": `  vault: {placement: compose, version: "2.2", hosts: [app1]}` + "\n => "},
 			"error: dependencies: vault is not deployed, but deploy/environments/staging/engine.yaml uses it for the KMS"},
+		{"Presidio on images by a minor",
+			map[string]string{
+				"environment.yaml": "dependencies:\n => dependencies:\n  presidio: {placement: compose, version: \"2.2\", hosts: [app1]}\n",
+				"engine.yaml":      "state: main\n => state: main\negress: {mode: mask, recognizer: {type: presidio, url: \"http://presidio:5002\", languages: [en]}}\n",
+			},
+			"error: dependencies.presidio: version 2.2: its images are tagged by the patch only, as 2.2.362"},
 		{"a dependency the engine does not use",
 			map[string]string{"environment.yaml": "dependencies:\n => dependencies:\n  kafka: {placement: compose, version: \"4.4\", hosts: [app1]}\n"},
 			"error: dependencies.kafka: the platform does not use it"},
@@ -181,6 +187,55 @@ func TestClickHouseCluster(t *testing.T) {
 		}
 		if all := strings.Join(got, "\n"); tc.want == "" && all != "" || !strings.Contains(all, tc.want) {
 			t.Errorf("%s of %d: %q, want %q", tc.env, tc.instances, all, tc.want)
+		}
+	}
+}
+
+// TestMonitoring: the monitoring's files are the platform's — the rule
+// file, the dashboards' directory, Alertmanager's configuration — and one
+// stack for now.
+func TestMonitoring(t *testing.T) {
+	dir := t.TempDir()
+	rules := filepath.Join(dir, "rules.yaml")
+	alerts := filepath.Join(dir, "alerts.yaml")
+	_ = os.WriteFile(rules, []byte("groups: []\n"), 0o644)
+	_ = os.WriteFile(alerts, []byte("route: {}\n"), 0o644)
+	_ = os.MkdirAll(filepath.Join(dir, "dashboards"), 0o755)
+	// the analytics' engine, serving its metrics: the monitoring is needed
+	base, err := os.ReadFile("testdata/platform/deploy/environments/analytics/engine.yaml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	config := filepath.Join(dir, "engine.yaml")
+	_ = os.WriteFile(config, append(base, []byte("telemetry:\n  metrics: {type: prometheus}\n")...), 0o644)
+	for _, tc := range []struct {
+		d    env.Dependency
+		want string
+	}{
+		{env.Dependency{Rules: rules, Dashboards: filepath.Join(dir, "dashboards"), Alerts: alerts}, ""},
+		{env.Dependency{}, "dependencies.monitoring: rules, the file reasonrd telemetry rules --model makes"},
+		{env.Dependency{Rules: filepath.Join(dir, "none.yaml")}, "dependencies.monitoring.rules:"},
+		{env.Dependency{Rules: rules, Dashboards: rules}, "dependencies.monitoring.dashboards: " + rules + " is not a directory"},
+		{env.Dependency{Rules: rules, Alerts: filepath.Join(dir, "none.yaml")}, "dependencies.monitoring.alerts:"},
+		{env.Dependency{Rules: rules, Instances: 2}, "dependencies.monitoring: one instance of the stack for now"},
+	} {
+		e, err := env.Load("testdata/platform", "analytics-k8s")
+		if err != nil {
+			t.Fatal(err)
+		}
+		d := tc.d
+		d.Placement, d.Version = env.Kubernetes, "1"
+		e.Dependencies["monitoring"] = &d
+		e.Engine.Config = config
+		var got []string
+		for _, p := range Environment(e, "testdata/platform/src/engine/components.yaml") {
+			if strings.Contains(p.String(), "monitoring") {
+				got = append(got, p.String())
+			}
+		}
+		all := strings.Join(got, "\n")
+		if tc.want == "" && all != "" || !strings.Contains(all, tc.want) {
+			t.Errorf("%+v: %q, want %q", tc.d, all, tc.want)
 		}
 	}
 }

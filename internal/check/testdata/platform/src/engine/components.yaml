@@ -1,9 +1,9 @@
 module: example.com/acme/build
 binary: acme-engine
-engine: github.com/tycheg/reasonr-engine v0.7.5
-port: github.com/tycheg/reasonr-engine/port v0.7.5
+engine: github.com/reasonr-lang/reasonr-engine v0.7.5
+port: github.com/reasonr-lang/reasonr-engine/port v0.7.5
 plugins:
-  - github.com/tycheg/reasonr-stateless/src v0.7.5
-  - github.com/tycheg/reasonr-postgres/src v0.7.5
-  - github.com/tycheg/reasonr-vault/src v0.7.5
-  - github.com/tycheg/reasonr-clickhouse/src v0.7.5
+  - github.com/reasonr-lang/reasonr-stateless/src v0.7.5
+  - github.com/reasonr-lang/reasonr-postgres/src v0.7.5
+  - github.com/reasonr-lang/reasonr-vault/src v0.7.5
+  - github.com/reasonr-lang/reasonr-clickhouse/src v0.7.5

@@ -25,13 +25,13 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/tycheg/reasonr-deploy/ci"
-	"github.com/tycheg/reasonr-deploy/internal/check"
-	"github.com/tycheg/reasonr-deploy/internal/env"
-	"github.com/tycheg/reasonr-deploy/internal/needs"
-	"github.com/tycheg/reasonr-deploy/internal/probe"
-	"github.com/tycheg/reasonr-deploy/internal/render"
-	"github.com/tycheg/reasonr-deploy/internal/restore"
+	"github.com/reasonr-lang/reasonr-deploy/ci"
+	"github.com/reasonr-lang/reasonr-deploy/internal/check"
+	"github.com/reasonr-lang/reasonr-deploy/internal/env"
+	"github.com/reasonr-lang/reasonr-deploy/internal/needs"
+	"github.com/reasonr-lang/reasonr-deploy/internal/probe"
+	"github.com/reasonr-lang/reasonr-deploy/internal/render"
+	"github.com/reasonr-lang/reasonr-deploy/internal/restore"
 )
 
 func main() { os.Exit(run(os.Args[1:], os.Stdout, os.Stderr)) }

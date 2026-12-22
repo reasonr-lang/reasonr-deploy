@@ -20,7 +20,7 @@ import (
 
 	"gopkg.in/yaml.v3"
 
-	"github.com/tycheg/reasonr-deploy/internal/env"
+	"github.com/reasonr-lang/reasonr-deploy/internal/env"
 )
 
 // Retention is how far back the backups reach (CloudNativePG's

@@ -7,7 +7,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/tycheg/reasonr-deploy/internal/env"
+	"github.com/reasonr-lang/reasonr-deploy/internal/env"
 )
 
 var now = time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC)

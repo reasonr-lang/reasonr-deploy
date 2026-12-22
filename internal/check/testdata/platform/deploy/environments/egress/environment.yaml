@@ -10,4 +10,4 @@ dependencies:
   postgres: {placement: compose, version: "19", hosts: [app1]}
   vault: {placement: compose, version: "2.2", hosts: [app1]}
   keycloak: {placement: compose, version: "26.5", hosts: [app1]}
-  presidio: {placement: compose, version: "2.2", hosts: [app1], instances: 2}
+  presidio: {placement: compose, version: "2.2.362", hosts: [app1], instances: 2}

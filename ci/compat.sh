@@ -39,8 +39,8 @@ engine() { # the release in $1 built into $2/bin
     # A model's own engine (reasonrd.yaml) keeps its tests in memory: the
     # checks build it again with the PostgreSQL store of its version.
     if [ -f reasonrd.yaml ] && ! grep -q reasonr-postgres reasonrd.yaml; then
-      v=$(sed -n 's/^engine: github.com\/tycheg\/reasonr-engine //p' reasonrd.yaml)
-      { cat reasonrd.yaml; echo "  - github.com/tycheg/reasonr-postgres/src $v"; } > "$2/reasonrd.compat.yaml"
+      v=$(sed -n 's/^engine: github.com\/reasonr-lang\/reasonr-engine //p' reasonrd.yaml)
+      { cat reasonrd.yaml; echo "  - github.com/reasonr-lang/reasonr-postgres/src $v"; } > "$2/reasonrd.compat.yaml"
       cp "$2/reasonrd.compat.yaml" reasonrd.compat.yaml
       reasonr-build -f reasonrd.compat.yaml -o "$2/bin/reasonrd" >/dev/null
       rm -f reasonrd.compat.yaml
@@ -118,7 +118,7 @@ say "1. the old release's tests pass on the new release's schema"
 [ "${COMPAT_MIXED:-true}" = true ] || { say "2. skipped (COMPAT_MIXED=false)"; exit 0; }
 # Shared test tenants came with the engine 0.7.8: an older engine passes
 # over the other's test tenants' units, so the check would fail for it.
-oldv=$(go version -m "$oldbin/reasonrd" | awk '$1 == "dep" && $2 == "github.com/tycheg/reasonr-engine" {print $3}')
+oldv=$(go version -m "$oldbin/reasonrd" | awk '$1 == "dep" && $2 == "github.com/reasonr-lang/reasonr-engine" {print $3}')
 if [ -n "$oldv" ] && [ "$(printf '%s\nv0.7.8\n' "$oldv" | sort -V | head -1)" != v0.7.8 ]; then
   say "2. skipped: the old release's engine $oldv shares no test tenants (0.7.8 and later do)"
   exit 0

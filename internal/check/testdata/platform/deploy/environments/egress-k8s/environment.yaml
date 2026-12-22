@@ -10,4 +10,4 @@ dependencies:
   postgres: {placement: kubernetes, version: "19"}
   vault: {placement: kubernetes, version: "2.2"}
   keycloak: {placement: kubernetes, version: "26.5"}
-  presidio: {placement: kubernetes, version: "2.2", instances: 2}
+  presidio: {placement: kubernetes, version: "2.2.362", instances: 2}
