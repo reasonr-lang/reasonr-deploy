@@ -195,6 +195,10 @@ func Environment(e *env.Environment, manifest string) []Problem {
 				}
 			}
 			versions(name, d.Version, errf, warnf)
+			if name == "presidio" && d.Placement != env.Systemd && strings.Count(d.Version, ".") < 2 {
+				// mcr.microsoft.com/presidio-analyzer has no tag of a minor.
+				errf("dependencies.presidio: version %s: its images are tagged by the patch only, as 2.2.362", d.Version)
+			}
 		case env.Managed:
 			if d.Connection == "" {
 				errf("dependencies.%s: a managed dependency names its connection", name)

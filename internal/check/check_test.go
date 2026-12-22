@@ -82,6 +82,12 @@ func TestProblems(t *testing.T) {
 		{"a dependency the engine uses, not deployed",
 			map[string]string{"environment.yaml": `  vault: {placement: compose, version: "2.2", hosts: [app1]}` + "\n => "},
 			"error: dependencies: vault is not deployed, but deploy/environments/staging/engine.yaml uses it for the KMS"},
+		{"Presidio on images by a minor",
+			map[string]string{
+				"environment.yaml": "dependencies:\n => dependencies:\n  presidio: {placement: compose, version: \"2.2\", hosts: [app1]}\n",
+				"engine.yaml":      "state: main\n => state: main\negress: {mode: mask, recognizer: {type: presidio, url: \"http://presidio:5002\", languages: [en]}}\n",
+			},
+			"error: dependencies.presidio: version 2.2: its images are tagged by the patch only, as 2.2.362"},
 		{"a dependency the engine does not use",
 			map[string]string{"environment.yaml": "dependencies:\n => dependencies:\n  kafka: {placement: compose, version: \"4.4\", hosts: [app1]}\n"},
 			"error: dependencies.kafka: the platform does not use it"},
