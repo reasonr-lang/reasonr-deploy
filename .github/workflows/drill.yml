@@ -9,8 +9,8 @@ name: drill
 #   on: { schedule: [{ cron: "0 4 1 * *" }] }
 #   jobs:
 #     drill:
-#       uses: reasonr-lang/reasonr-deploy/.github/workflows/drill.yml@v0.7.11
-#       with: { deploy-ref: v0.7.11, environment: staging-k8s, gitops: "${{ vars.GITOPS }}" }
+#       uses: reasonr-lang/reasonr-deploy/.github/workflows/drill.yml@v0.8.0
+#       with: { deploy-ref: v0.8.0, environment: staging-k8s, gitops: "${{ vars.GITOPS }}" }
 #       secrets: { gitops-token: "${{ secrets.GITOPS_TOKEN }}", kubeconfig: "${{ secrets.KUBECONFIG }}", probe-password: "${{ secrets.PROBE_PASSWORD }}" }
 
 on:
