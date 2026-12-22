@@ -58,6 +58,15 @@ func TestAppContext(t *testing.T) {
 	if err := AppContext(e, dir); err == nil || !strings.Contains(err.Error(), "example.org/gone@v2.0.0 is not in the module cache") {
 		t.Fatalf("a module not in the cache: %v", err)
 	}
+	// a replaced module is its directory, relative to the project or absolute
+	abs := filepath.Join(root, "elsewhere")
+	write("model/reasonr.yaml", "module: acme\nrequires:\n  example.org/a: v1.0.0\n  example.org/b: v1.0.0\nreplace:\n  example.org/a: ../auth\n  example.org/b: "+abs+"\n")
+	if err := os.MkdirAll(abs, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if mods, err := Modules(filepath.Join(root, "model", "src")); err != nil || len(mods) != 2 || mods[0].Dir != filepath.Join(root, "auth") || mods[1].Dir != abs {
+		t.Fatalf("the replaced modules: %+v %v", mods, err)
+	}
 	// a compiled engine holds one model's program
 	write("model/reasonr.yaml", "module: acme\n")
 	e.Artifact.Compiled = "components.yaml"

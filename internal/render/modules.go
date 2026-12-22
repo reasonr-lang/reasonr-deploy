@@ -49,7 +49,9 @@ func Modules(model string) ([]Module, error) {
 	var mods []Module
 	for _, path := range sortedStrings(p.Requires) {
 		dir := filepath.Join(cache, filepath.FromSlash(path)+"@"+p.Requires[path])
-		if r := p.Replace[path]; r != "" {
+		if r := p.Replace[path]; filepath.IsAbs(r) {
+			dir = r
+		} else if r != "" {
 			dir = filepath.Join(filepath.Dir(model), r)
 		}
 		if _, err := os.Stat(dir); err != nil {
