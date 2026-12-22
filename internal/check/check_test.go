@@ -184,3 +184,52 @@ func TestClickHouseCluster(t *testing.T) {
 		}
 	}
 }
+
+// TestMonitoring: the monitoring's files are the platform's — the rule
+// file, the dashboards' directory, Alertmanager's configuration — and one
+// stack for now.
+func TestMonitoring(t *testing.T) {
+	dir := t.TempDir()
+	rules := filepath.Join(dir, "rules.yaml")
+	alerts := filepath.Join(dir, "alerts.yaml")
+	_ = os.WriteFile(rules, []byte("groups: []\n"), 0o644)
+	_ = os.WriteFile(alerts, []byte("route: {}\n"), 0o644)
+	_ = os.MkdirAll(filepath.Join(dir, "dashboards"), 0o755)
+	// the analytics' engine, serving its metrics: the monitoring is needed
+	base, err := os.ReadFile("testdata/platform/deploy/environments/analytics/engine.yaml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	config := filepath.Join(dir, "engine.yaml")
+	_ = os.WriteFile(config, append(base, []byte("telemetry:\n  metrics: {type: prometheus}\n")...), 0o644)
+	for _, tc := range []struct {
+		d    env.Dependency
+		want string
+	}{
+		{env.Dependency{Rules: rules, Dashboards: filepath.Join(dir, "dashboards"), Alerts: alerts}, ""},
+		{env.Dependency{}, "dependencies.monitoring: rules, the file reasonrd telemetry rules --model makes"},
+		{env.Dependency{Rules: filepath.Join(dir, "none.yaml")}, "dependencies.monitoring.rules:"},
+		{env.Dependency{Rules: rules, Dashboards: rules}, "dependencies.monitoring.dashboards: " + rules + " is not a directory"},
+		{env.Dependency{Rules: rules, Alerts: filepath.Join(dir, "none.yaml")}, "dependencies.monitoring.alerts:"},
+		{env.Dependency{Rules: rules, Instances: 2}, "dependencies.monitoring: one instance of the stack for now"},
+	} {
+		e, err := env.Load("testdata/platform", "analytics-k8s")
+		if err != nil {
+			t.Fatal(err)
+		}
+		d := tc.d
+		d.Placement, d.Version = env.Kubernetes, "1"
+		e.Dependencies["monitoring"] = &d
+		e.Engine.Config = config
+		var got []string
+		for _, p := range Environment(e, "testdata/platform/src/engine/components.yaml") {
+			if strings.Contains(p.String(), "monitoring") {
+				got = append(got, p.String())
+			}
+		}
+		all := strings.Join(got, "\n")
+		if tc.want == "" && all != "" || !strings.Contains(all, tc.want) {
+			t.Errorf("%+v: %q, want %q", tc.d, all, tc.want)
+		}
+	}
+}
