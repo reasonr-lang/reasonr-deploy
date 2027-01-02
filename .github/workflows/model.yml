@@ -6,8 +6,8 @@ name: model
 #
 #   jobs:
 #     model:
-#       uses: reasonr-lang/reasonr-deploy/.github/workflows/model.yml@v0.8.2
-#       with: { deploy-ref: v0.8.2 }
+#       uses: reasonr-lang/reasonr-deploy/.github/workflows/model.yml@v0.8.3
+#       with: { deploy-ref: v0.8.3 }
 
 on:
   workflow_call:
